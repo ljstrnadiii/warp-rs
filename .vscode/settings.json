@@ -1,0 +1,8 @@
+{
+  "rust-analyzer.cargo.features": [
+    "proj"
+  ],
+  "rust-analyzer.check.features": [
+    "proj"
+  ]
+}
