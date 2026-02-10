@@ -15,7 +15,7 @@ pub use planner::{
 };
 pub use raster::{RasterLayout, RasterOwned, RasterView};
 pub use transform::{CoordinateTransform, IdentityTransform};
-pub use warp::{Resample, reproject};
+pub use warp::{NodataPolicy, Resample, reproject};
 
 #[cfg(feature = "proj")]
 pub use transform::ProjTransform;

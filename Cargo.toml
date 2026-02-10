@@ -11,3 +11,11 @@ proj = ["dep:proj"]
 rayon = "1.11.0"
 thiserror = "2.0.17"
 proj = { version = "0.31.0", optional = true }
+
+[dev-dependencies]
+criterion = "0.5.1"
+
+[[bench]]
+name = "reproject_matrix"
+harness = false
+required-features = ["proj"]

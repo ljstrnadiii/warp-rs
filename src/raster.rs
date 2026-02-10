@@ -8,6 +8,17 @@ pub enum RasterLayout {
     Planar,
 }
 
+impl RasterLayout {
+    pub const ALL: [Self; 2] = [Self::Chunky, Self::Planar];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chunky => "Chunky",
+            Self::Planar => "Planar",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RasterView<'a> {
     data: &'a [f32],
