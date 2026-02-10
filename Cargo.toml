@@ -6,11 +6,15 @@ edition = "2024"
 [features]
 default = []
 proj = ["dep:proj"]
+e2e-tiff = ["proj", "dep:async-tiff", "dep:object_store", "dep:tokio"]
 
 [dependencies]
 rayon = "1.11.0"
 thiserror = "2.0.17"
 proj = { version = "0.31.0", optional = true }
+async-tiff = { version = "0.2.0", optional = true, default-features = false, features = ["object_store"] }
+object_store = { version = "0.13", optional = true }
+tokio = { version = "1.43.0", optional = true, default-features = false, features = ["rt"] }
 
 [dev-dependencies]
 criterion = "0.5.1"

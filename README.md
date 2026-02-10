@@ -84,6 +84,29 @@ This is intended to integrate cleanly with tile fetch/decode layers (for example
 
 - default: no PROJ dependency
 - `proj`: enables `ProjTransform` via optional `proj` crate
+- `e2e-tiff`: enables local `async-tiff` E2E example (`TCI.tif` read/decode + warp)
+
+## Benchmarks
+
+Run Criterion benchmarks (layout x resample matrix) for a moderate `3 x 1024 x 1024` raster from `EPSG:4326` to `EPSG:3857`:
+
+```bash
+cargo bench --features proj
+```
+
+Run a large one-shot reprojection benchmark example for `10 x 10000 x 10000`:
+
+```bash
+cargo run --release --features proj --example bench_large_4326_3857
+```
+
+Run an end-to-end local GeoTIFF read/decode + warp example using `async-tiff`:
+
+```bash
+cargo run --release --features e2e-tiff --example e2e_async_tiff_tci -- TCI.tif
+```
+
+To cap destination output size for faster iteration, set `WARP_E2E_MAX_DIM` (for example `512`).
 
 ## Development TODOs
 

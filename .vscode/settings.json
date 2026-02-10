@@ -1,8 +1,10 @@
 {
   "rust-analyzer.cargo.features": [
-    "proj"
+    "proj",
+    "e2e-tiff"
   ],
   "rust-analyzer.check.features": [
-    "proj"
+    "proj",
+    "e2e-tiff"
   ]
 }
