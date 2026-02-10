@@ -16,6 +16,8 @@ fn main() {
 
 #[cfg(feature = "e2e-tiff")]
 mod e2e {
+    use std::fs::File;
+    use std::io::{BufWriter, Write};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Instant;
@@ -30,7 +32,7 @@ mod e2e {
     use object_store::path::Path as ObjectPath;
     use warp_rs::{
         Affine2D, CoordinateTransform, GridSpec, NodataPolicy, ProjTransform, RasterLayout,
-        RasterView, Resample, reproject,
+        RasterOwned, RasterView, Resample, reproject,
     };
 
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -38,6 +40,10 @@ mod e2e {
             .nth(1)
             .unwrap_or_else(|| "TCI.tif".to_string());
         let input_path = PathBuf::from(input_path);
+        let output_path = std::env::args()
+            .nth(2)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_output_path(&input_path));
 
         let max_dim = std::env::var("WARP_E2E_MAX_DIM")
             .ok()
@@ -95,12 +101,16 @@ mod e2e {
             src,
             &src_grid,
             &dst_grid,
-            Resample::Nearest,
+            Resample::Bilinear,
             &dst_to_src,
             nodata,
             NodataPolicy::PixelStrict,
         )?;
         let warp_elapsed = warp_started.elapsed();
+
+        let write_started = Instant::now();
+        write_tiff_u8(&output_path, &out, &dst_grid)?;
+        let write_elapsed = write_started.elapsed();
 
         println!();
         println!("E2E summary:");
@@ -114,14 +124,27 @@ mod e2e {
         println!("  metadata+tile fetch: {:.3}s", fetch_elapsed.as_secs_f64());
         println!("  decode+stitch: {:.3}s", decode_elapsed.as_secs_f64());
         println!("  warp: {:.3}s", warp_elapsed.as_secs_f64());
+        println!("  write tiff: {:.3}s", write_elapsed.as_secs_f64());
         println!("  output layout: {}", out.layout().as_str());
+        println!("  output path: {}", output_path.display());
         println!(
             "  output first sample: {}",
             out.data().first().copied().unwrap_or(0.0)
         );
+        println!("  output tags: GeoTIFF (ModelTransformation + GeoKeyDirectory)");
 
         // Planner integration is intentionally omitted in this first E2E example.
         Ok(())
+    }
+
+    fn default_output_path(input_path: &Path) -> PathBuf {
+        let stem = input_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        let mut out = input_path.to_path_buf();
+        out.set_file_name(format!("{stem}_3857_warped.tif"));
+        out
     }
 
     fn load_ifd_and_tiles(
@@ -368,5 +391,289 @@ mod e2e {
             TypedArray::Float32(v) => v[idx],
             TypedArray::Float64(v) => v[idx] as f32,
         }
+    }
+
+    fn write_tiff_u8(
+        path: &Path,
+        raster: &RasterOwned,
+        dst_grid: &GridSpec,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let width = raster.width();
+        let height = raster.height();
+        let bands = raster.bands();
+
+        if !(bands == 1 || bands == 3) {
+            return Err(format!(
+                "TIFF writer currently supports 1-band (gray) or 3-band (RGB) output; got {bands}"
+            )
+            .into());
+        }
+
+        let len = width
+            .checked_mul(height)
+            .and_then(|v| v.checked_mul(bands))
+            .ok_or_else(|| "output raster too large to encode".to_string())?;
+        let mut interleaved = vec![0u8; len];
+
+        match raster.layout() {
+            RasterLayout::Chunky => {
+                for (dst, src) in interleaved.iter_mut().zip(raster.data().iter().copied()) {
+                    *dst = f32_to_u8(src);
+                }
+            }
+            RasterLayout::Planar => {
+                for y in 0..height {
+                    for x in 0..width {
+                        for band in 0..bands {
+                            let src_idx = band * (width * height) + y * width + x;
+                            let dst_idx = (y * width + x) * bands + band;
+                            interleaved[dst_idx] = f32_to_u8(raster.data()[src_idx]);
+                        }
+                    }
+                }
+            }
+        }
+
+        write_geotiff_u8(path, width, height, bands, &interleaved, dst_grid)
+    }
+
+    fn f32_to_u8(v: f32) -> u8 {
+        if !v.is_finite() {
+            return 0;
+        }
+        v.round().clamp(0.0, 255.0) as u8
+    }
+
+    fn write_geotiff_u8(
+        path: &Path,
+        width: usize,
+        height: usize,
+        bands: usize,
+        pixels: &[u8],
+        dst_grid: &GridSpec,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let expected = width
+            .checked_mul(height)
+            .and_then(|v| v.checked_mul(bands))
+            .ok_or_else(|| "TIFF shape overflow".to_string())?;
+        if pixels.len() != expected {
+            return Err(format!(
+                "TIFF data length mismatch: expected {}, got {}",
+                expected,
+                pixels.len()
+            )
+            .into());
+        }
+
+        let epsg = parse_epsg_code(dst_grid.crs.as_deref())
+            .ok_or_else(|| "destination CRS must be EPSG:<code> for GeoTIFF output".to_string())?;
+
+        let data_offset = 8usize;
+        let ifd_offset = data_offset
+            .checked_add(pixels.len())
+            .ok_or_else(|| "TIFF offset overflow".to_string())?;
+        let width_u32 = u32::try_from(width).map_err(|_| "width exceeds TIFF u32 limit")?;
+        let height_u32 = u32::try_from(height).map_err(|_| "height exceeds TIFF u32 limit")?;
+        let bytes_u32 =
+            u32::try_from(pixels.len()).map_err(|_| "pixel data exceeds TIFF u32 limit")?;
+        let photometric = if bands == 1 { 1u32 } else { 2u32 }; // 1=BlackIsZero, 2=RGB
+
+        let mut entries = Vec::<IfdEntry>::new();
+        entries.push(IfdEntry::new(256, 4, 1, width_u32)); // ImageWidth
+        entries.push(IfdEntry::new(257, 4, 1, height_u32)); // ImageLength
+        entries.push(IfdEntry::new(
+            259, 3, 1, 1, // Compression=None
+        ));
+        entries.push(IfdEntry::new(262, 3, 1, photometric)); // PhotometricInterpretation
+        entries.push(IfdEntry::new(273, 4, 1, 8)); // StripOffsets
+        entries.push(IfdEntry::new(
+            277,
+            3,
+            1,
+            u32::try_from(bands).map_err(|_| "bands exceeds u32 limit")?,
+        )); // SamplesPerPixel
+        entries.push(IfdEntry::new(278, 4, 1, height_u32)); // RowsPerStrip
+        entries.push(IfdEntry::new(279, 4, 1, bytes_u32)); // StripByteCounts
+        entries.push(IfdEntry::new(284, 3, 1, 1)); // PlanarConfiguration=Chunky
+
+        let geokeys = build_geo_key_directory(epsg);
+        let model_transform = affine_to_model_transformation(dst_grid.affine);
+
+        // BitsPerSample is inline for gray, out-of-line for RGB.
+        let bits_count = u32::try_from(bands).map_err(|_| "bands exceeds u32 limit")?;
+        entries.push(IfdEntry::new(258, 3, bits_count, 8));
+        // ModelTransformationTag and GeoKeyDirectoryTag payloads are always out-of-line.
+        entries.push(IfdEntry::new(
+            34264, 12, 16, 0, // patched below
+        ));
+        entries.push(IfdEntry::new(
+            34735,
+            3,
+            u32::try_from(geokeys.len()).map_err(|_| "GeoKeyDirectory too large")?,
+            0, // patched below
+        ));
+
+        entries.sort_by_key(|e| e.tag);
+
+        let entry_count =
+            u16::try_from(entries.len()).map_err(|_| "too many IFD entries for classic TIFF")?;
+        let ifd_size = 2usize + usize::from(entry_count) * 12 + 4;
+
+        let mut extra = Vec::<u8>::new();
+
+        let mut push_extra =
+            |bytes: &[u8], align: usize| -> Result<u32, Box<dyn std::error::Error>> {
+                while align > 1 && (extra.len() % align != 0) {
+                    extra.push(0);
+                }
+                let absolute = ifd_offset
+                    .checked_add(ifd_size)
+                    .and_then(|v| v.checked_add(extra.len()))
+                    .ok_or_else(|| "TIFF extra-data offset overflow".to_string())?;
+                let absolute_u32 = u32::try_from(absolute)
+                    .map_err(|_| "TIFF too large for classic 32-bit offsets")?;
+                extra.extend_from_slice(bytes);
+                Ok(absolute_u32)
+            };
+
+        if bands == 3 {
+            let mut bits_bytes = Vec::with_capacity(6);
+            for _ in 0..3 {
+                bits_bytes.extend_from_slice(&8u16.to_le_bytes());
+            }
+            let bits_offset = push_extra(&bits_bytes, 2)?;
+            let bits_entry = entries
+                .iter_mut()
+                .find(|e| e.tag == 258)
+                .ok_or_else(|| "internal error: missing BitsPerSample entry".to_string())?;
+            bits_entry.value_or_offset = bits_offset;
+        }
+
+        let mut transform_bytes = Vec::with_capacity(16 * 8);
+        for value in model_transform {
+            transform_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let transform_offset = push_extra(&transform_bytes, 8)?;
+        let transform_entry = entries
+            .iter_mut()
+            .find(|e| e.tag == 34264)
+            .ok_or_else(|| "internal error: missing ModelTransformation entry".to_string())?;
+        transform_entry.value_or_offset = transform_offset;
+
+        let mut geokey_bytes = Vec::with_capacity(geokeys.len() * 2);
+        for key in geokeys {
+            geokey_bytes.extend_from_slice(&key.to_le_bytes());
+        }
+        let geokey_offset = push_extra(&geokey_bytes, 2)?;
+        let geokey_entry = entries
+            .iter_mut()
+            .find(|e| e.tag == 34735)
+            .ok_or_else(|| "internal error: missing GeoKeyDirectory entry".to_string())?;
+        geokey_entry.value_or_offset = geokey_offset;
+
+        let ifd_offset_u32 =
+            u32::try_from(ifd_offset).map_err(|_| "TIFF too large for classic 32-bit offsets")?;
+
+        let mut writer = BufWriter::new(File::create(path)?);
+
+        // TIFF header ("II", magic 42, offset to first IFD)
+        writer.write_all(b"II")?;
+        write_u16_le(&mut writer, 42)?;
+        write_u32_le(&mut writer, ifd_offset_u32)?;
+
+        // Single-strip uncompressed pixel data
+        writer.write_all(pixels)?;
+
+        write_u16_le(&mut writer, entry_count)?;
+        for entry in entries {
+            write_ifd_entry(
+                &mut writer,
+                entry.tag,
+                entry.field_type,
+                entry.count,
+                entry.value_or_offset,
+            )?;
+        }
+        write_u32_le(&mut writer, 0)?; // no next IFD
+        writer.write_all(&extra)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    struct IfdEntry {
+        tag: u16,
+        field_type: u16,
+        count: u32,
+        value_or_offset: u32,
+    }
+
+    impl IfdEntry {
+        fn new(tag: u16, field_type: u16, count: u32, value_or_offset: u32) -> Self {
+            Self {
+                tag,
+                field_type,
+                count,
+                value_or_offset,
+            }
+        }
+    }
+
+    fn parse_epsg_code(crs: Option<&str>) -> Option<u16> {
+        let crs = crs?;
+        let code = crs.strip_prefix("EPSG:")?;
+        code.parse::<u16>().ok()
+    }
+
+    fn build_geo_key_directory(epsg: u16) -> Vec<u16> {
+        // GeoKeyDirectoryTag header: [KeyDirectoryVersion, KeyRevision, MinorRevision, NumberOfKeys]
+        // Then 4-tuples: [KeyID, TIFFTagLocation, Count, Value_Offset].
+        //
+        // Keep this minimal but standards-compliant: model type, raster type, and EPSG code key.
+        let is_geographic = (4000..5000).contains(&epsg);
+        if is_geographic {
+            vec![
+                1, 1, 0, 3, // header
+                1024, 0, 1, 2, // GTModelTypeGeoKey = Geographic
+                1025, 0, 1, 1, // GTRasterTypeGeoKey = PixelIsArea
+                2048, 0, 1, epsg, // GeographicTypeGeoKey
+            ]
+        } else {
+            vec![
+                1, 1, 0, 3, // header
+                1024, 0, 1, 1, // GTModelTypeGeoKey = Projected
+                1025, 0, 1, 1, // GTRasterTypeGeoKey = PixelIsArea
+                3072, 0, 1, epsg, // ProjectedCSTypeGeoKey
+            ]
+        }
+    }
+
+    fn affine_to_model_transformation(affine: Affine2D) -> [f64; 16] {
+        [
+            affine.a, affine.b, 0.0, affine.c, affine.d, affine.e, 0.0, affine.f, 0.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+
+    fn write_ifd_entry<W: Write>(
+        writer: &mut W,
+        tag: u16,
+        field_type: u16,
+        count: u32,
+        value_or_offset: u32,
+    ) -> std::io::Result<()> {
+        write_u16_le(writer, tag)?;
+        write_u16_le(writer, field_type)?;
+        write_u32_le(writer, count)?;
+        write_u32_le(writer, value_or_offset)?;
+        Ok(())
+    }
+
+    fn write_u16_le<W: Write>(writer: &mut W, value: u16) -> std::io::Result<()> {
+        writer.write_all(&value.to_le_bytes())
+    }
+
+    fn write_u32_le<W: Write>(writer: &mut W, value: u32) -> std::io::Result<()> {
+        writer.write_all(&value.to_le_bytes())
     }
 }
