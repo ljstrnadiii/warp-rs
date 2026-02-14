@@ -359,7 +359,7 @@ fn sample_point(
     max_py: &mut f64,
     seen: &mut bool,
 ) {
-    let (world_x, world_y) = dst_grid.affine.map(x as f64, y as f64);
+    let (world_x, world_y) = dst_grid.affine.map(x as f64 + 0.5, y as f64 + 0.5);
     let Some((src_world_x, src_world_y)) = dst_to_src.transform(world_x, world_y) else {
         return;
     };

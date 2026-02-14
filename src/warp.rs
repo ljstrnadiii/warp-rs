@@ -116,8 +116,15 @@ fn reproject_chunky_out(
         .par_chunks_mut(row_width)
         .enumerate()
         .for_each(|(y, row)| {
-            let mut world_x = dst_grid.affine.b.mul_add(y as f64, dst_grid.affine.c);
-            let mut world_y = dst_grid.affine.e.mul_add(y as f64, dst_grid.affine.f);
+            let y_center = y as f64 + 0.5;
+            let mut world_x = dst_grid
+                .affine
+                .a
+                .mul_add(0.5, dst_grid.affine.b.mul_add(y_center, dst_grid.affine.c));
+            let mut world_y = dst_grid
+                .affine
+                .d
+                .mul_add(0.5, dst_grid.affine.e.mul_add(y_center, dst_grid.affine.f));
 
             for x in 0..dst_grid.width {
                 let base = x * src.bands();
@@ -184,8 +191,15 @@ fn reproject_planar_out(
 
     (0..height).into_par_iter().for_each(|y| {
         let out_ptr = out_addr as *mut f32;
-        let mut world_x = dst_grid.affine.b.mul_add(y as f64, dst_grid.affine.c);
-        let mut world_y = dst_grid.affine.e.mul_add(y as f64, dst_grid.affine.f);
+        let y_center = y as f64 + 0.5;
+        let mut world_x = dst_grid
+            .affine
+            .a
+            .mul_add(0.5, dst_grid.affine.b.mul_add(y_center, dst_grid.affine.c));
+        let mut world_y = dst_grid
+            .affine
+            .d
+            .mul_add(0.5, dst_grid.affine.e.mul_add(y_center, dst_grid.affine.f));
 
         for x in 0..width {
             let Some((src_world_x, src_world_y)) = dst_to_src.transform(world_x, world_y) else {
@@ -240,8 +254,10 @@ fn sample_nearest(
     out: &mut [f32],
     base: usize,
 ) -> bool {
-    let x = px.round() as isize;
-    let y = py.round() as isize;
+    // `px`/`py` are source pixel coordinates evaluated at destination pixel centers.
+    // For nearest, this matches choosing the source pixel containing that point.
+    let x = px.floor() as isize;
+    let y = py.floor() as isize;
     if !in_bounds(src, x, y) {
         return false;
     }
@@ -266,8 +282,10 @@ fn sample_bilinear(
     out: &mut [f32],
     base: usize,
 ) -> bool {
-    let x0 = px.floor() as isize;
-    let y0 = py.floor() as isize;
+    // GDAL-like center semantics: transformed coordinates refer to pixel/line space
+    // with samples evaluated at destination pixel centers.
+    let x0 = (px - 0.5).floor() as isize;
+    let y0 = (py - 0.5).floor() as isize;
     let x1 = x0 + 1;
     let y1 = y0 + 1;
 
@@ -283,8 +301,8 @@ fn sample_bilinear(
     let x1u = x1 as usize;
     let y0u = y0 as usize;
     let y1u = y1 as usize;
-    let dx = px - x0 as f64;
-    let dy = py - y0 as f64;
+    let dx = (px - 0.5) - x0 as f64;
+    let dy = (py - 0.5) - y0 as f64;
 
     let w00 = (1.0 - dx) * (1.0 - dy);
     let w10 = dx * (1.0 - dy);
@@ -321,8 +339,8 @@ fn sample_nearest_per_band(
     base: usize,
     fill: f32,
 ) {
-    let src_x = px.round() as isize;
-    let src_y = py.round() as isize;
+    let src_x = px.floor() as isize;
+    let src_y = py.floor() as isize;
     if !in_bounds(src, src_x, src_y) {
         write_fill(out, base, src.bands(), fill);
         return;
@@ -349,13 +367,13 @@ fn sample_bilinear_weighted_per_band(
     base: usize,
     fill: f32,
 ) {
-    let x0 = px.floor() as isize;
-    let y0 = py.floor() as isize;
+    let x0 = (px - 0.5).floor() as isize;
+    let y0 = (py - 0.5).floor() as isize;
     let x1 = x0 + 1;
     let y1 = y0 + 1;
 
-    let dx = px - x0 as f64;
-    let dy = py - y0 as f64;
+    let dx = (px - 0.5) - x0 as f64;
+    let dy = (py - 0.5) - y0 as f64;
 
     let w00 = (1.0 - dx) * (1.0 - dy);
     let w10 = dx * (1.0 - dy);
@@ -427,8 +445,8 @@ fn sample_nearest_planar(
     dst_y: usize,
     dst_x: usize,
 ) -> bool {
-    let src_x = px.round() as isize;
-    let src_y = py.round() as isize;
+    let src_x = px.floor() as isize;
+    let src_y = py.floor() as isize;
     if !in_bounds(src, src_x, src_y) {
         return false;
     }
@@ -465,8 +483,8 @@ fn sample_nearest_planar_per_band(
     dst_x: usize,
     fill: f32,
 ) {
-    let src_x = px.round() as isize;
-    let src_y = py.round() as isize;
+    let src_x = px.floor() as isize;
+    let src_y = py.floor() as isize;
     if !in_bounds(src, src_x, src_y) {
         write_planar_fill(out_ptr, plane_size, width, bands, dst_y, dst_x, fill);
         return;
@@ -502,8 +520,8 @@ fn sample_bilinear_planar(
     y: usize,
     x: usize,
 ) -> bool {
-    let x0 = px.floor() as isize;
-    let y0 = py.floor() as isize;
+    let x0 = (px - 0.5).floor() as isize;
+    let y0 = (py - 0.5).floor() as isize;
     let x1 = x0 + 1;
     let y1 = y0 + 1;
 
@@ -519,8 +537,8 @@ fn sample_bilinear_planar(
     let x1u = x1 as usize;
     let y0u = y0 as usize;
     let y1u = y1 as usize;
-    let dx = px - x0 as f64;
-    let dy = py - y0 as f64;
+    let dx = (px - 0.5) - x0 as f64;
+    let dy = (py - 0.5) - y0 as f64;
 
     let w00 = (1.0 - dx) * (1.0 - dy);
     let w10 = dx * (1.0 - dy);
@@ -568,13 +586,13 @@ fn sample_bilinear_planar_weighted_per_band(
     x: usize,
     fill: f32,
 ) {
-    let x0 = px.floor() as isize;
-    let y0 = py.floor() as isize;
+    let x0 = (px - 0.5).floor() as isize;
+    let y0 = (py - 0.5).floor() as isize;
     let x1 = x0 + 1;
     let y1 = y0 + 1;
 
-    let dx = px - x0 as f64;
-    let dy = py - y0 as f64;
+    let dx = (px - 0.5) - x0 as f64;
+    let dy = (py - 0.5) - y0 as f64;
 
     let w00 = (1.0 - dx) * (1.0 - dy);
     let w10 = dx * (1.0 - dy);
