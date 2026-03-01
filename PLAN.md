@@ -13,6 +13,7 @@
 - Start with non-complex dtypes.
 - First resampling additions are `Cubic`, `Average`, and `Sum`.
 - Keep review slices small and unmixed.
+- Use one built-in nodata mode (GDAL-like partial/per-band semantics); no runtime nodata policy toggle.
 
 ## Commit Strategy (No Mixed Concerns)
 1. Commit order is `ndarray -> dtypes -> resampling`.
@@ -50,7 +51,7 @@
 - Boundary adapters remain for chunky and planar interop.
 - Introduce output dtype and working dtype policy.
 - Expand `Resample` enum with explicit unsupported errors for staged methods.
-- Extend nodata and mask validity policy in phases.
+- Keep nodata handling fixed to a single partial/per-band policy for now.
 
 ## Phased Implementation and Commit Map
 

@@ -31,8 +31,8 @@ mod e2e {
     use object_store::local::LocalFileSystem;
     use object_store::path::Path as ObjectPath;
     use warp_rs::{
-        Affine2D, CoordinateTransform, GridSpec, NodataPolicy, ProjTransform, RasterLayout,
-        RasterOwned, RasterView, Resample, reproject,
+        Affine2D, CoordinateTransform, GridSpec, ProjTransform, RasterLayout, RasterOwned,
+        RasterView, Resample, reproject,
     };
 
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -104,7 +104,6 @@ mod e2e {
             Resample::Bilinear,
             &dst_to_src,
             nodata,
-            NodataPolicy::PixelStrict,
         )?;
         let warp_elapsed = warp_started.elapsed();
 

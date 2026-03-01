@@ -13,8 +13,7 @@ mod bench {
     use std::time::Instant;
 
     use warp_rs::{
-        Affine2D, GridSpec, NodataPolicy, ProjTransform, RasterLayout, RasterView, Resample,
-        reproject,
+        Affine2D, GridSpec, ProjTransform, RasterLayout, RasterView, Resample, reproject,
     };
 
     const WIDTH: usize = 10_000;
@@ -44,16 +43,8 @@ mod bench {
         bytes: usize,
     ) -> BenchResult {
         let started = Instant::now();
-        let out = reproject(
-            src,
-            src_grid,
-            dst_grid,
-            resample,
-            dst_to_src,
-            None,
-            NodataPolicy::PixelStrict,
-        )
-        .expect("reproject succeeds");
+        let out = reproject(src, src_grid, dst_grid, resample, dst_to_src, None)
+            .expect("reproject succeeds");
         let elapsed = started.elapsed();
 
         // Prevent optimizer from dropping the full warp path in release builds.

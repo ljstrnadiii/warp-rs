@@ -1,6 +1,4 @@
-use warp_rs::{
-    Affine2D, GridSpec, IdentityTransform, NodataPolicy, RasterView, Resample, reproject,
-};
+use warp_rs::{Affine2D, GridSpec, IdentityTransform, RasterView, Resample, reproject};
 
 fn run_fixture(
     src_data: &[f32],
@@ -12,7 +10,6 @@ fn run_fixture(
     dst_affine: Affine2D,
     resample: Resample,
     src_nodata: Option<f32>,
-    nodata_policy: NodataPolicy,
 ) -> Vec<f32> {
     let src = RasterView::try_new(src_data, src_width, src_height, src_bands).unwrap();
     let src_grid = GridSpec::new(src_width, src_height, Affine2D::identity());
@@ -25,7 +22,6 @@ fn run_fixture(
         resample,
         &IdentityTransform,
         src_nodata,
-        nodata_policy,
     )
     .unwrap()
     .into_inner()
@@ -47,7 +43,6 @@ fn e2e_bilinear_center_value() {
         Affine2D::new(1.0, 0.0, 0.5, 0.0, 1.0, 0.5),
         Resample::Bilinear,
         None,
-        NodataPolicy::PixelStrict,
     );
     assert!((out[0] - 15.0).abs() < 1e-6);
 }
@@ -71,7 +66,6 @@ fn e2e_average_and_sum_per_band_weighted_with_nodata() {
         dst_affine,
         Resample::Average,
         Some(nodata),
-        NodataPolicy::PerBandWeighted,
     );
     let sum_out = run_fixture(
         &src_data,
@@ -83,7 +77,6 @@ fn e2e_average_and_sum_per_band_weighted_with_nodata() {
         dst_affine,
         Resample::Sum,
         Some(nodata),
-        NodataPolicy::PerBandWeighted,
     );
 
     assert!((avg_out[0] - (40.0 / 3.0)).abs() < 1e-6);
@@ -110,7 +103,6 @@ fn e2e_cubic_on_linear_surface() {
         Affine2D::new(1.0, 0.0, 2.25, 0.0, 1.0, 2.25),
         Resample::Cubic,
         None,
-        NodataPolicy::PixelStrict,
     );
     assert!((out[0] - 6.75).abs() < 1e-4);
 }
