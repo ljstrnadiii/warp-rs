@@ -190,6 +190,7 @@ fn bench_reproject_matrix(c: &mut Criterion) {
                                 resample,
                                 &dst_to_src,
                                 src_nodata,
+                                None,
                             )
                             .expect("reproject benchmark run succeeds");
                             black_box(out.data()[0]);

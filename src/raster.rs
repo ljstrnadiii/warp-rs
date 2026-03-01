@@ -1,4 +1,4 @@
-use crate::{ToF32, WarpError};
+use crate::{Pixel, WarpError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RasterLayout {
@@ -279,29 +279,19 @@ where
     pub fn from_ndarray_bhw(data: ndarray::Array3<T>, layout: RasterLayout) -> Self {
         let data = match layout {
             RasterLayout::Planar => data,
-            RasterLayout::Chunky => {
-                let (bands, height, width) = data.dim();
-                let mut flat =
-                    Vec::with_capacity(width.saturating_mul(height).saturating_mul(bands));
-                for y in 0..height {
-                    for x in 0..width {
-                        for band in 0..bands {
-                            flat.push(data[[band, y, x]].clone());
-                        }
-                    }
-                }
-                ndarray::Array3::from_shape_vec((height, width, bands), flat)
-                    .expect("chunky shape is derived from ndarray dimensions")
-            }
+            RasterLayout::Chunky => data
+                .permuted_axes([1, 2, 0])
+                .as_standard_layout()
+                .to_owned(),
         };
 
         Self { data, layout }
     }
 }
 
-impl RasterOwned<f32> {
-    pub fn try_new_typed<T: ToF32>(
-        data: &[T],
+impl<T: Pixel> RasterOwned<T> {
+    pub fn try_new_typed<U: Pixel>(
+        data: &[U],
         width: usize,
         height: usize,
         bands: usize,
@@ -309,8 +299,8 @@ impl RasterOwned<f32> {
         Self::try_new_typed_with_layout(data, width, height, bands, RasterLayout::Chunky)
     }
 
-    pub fn try_new_typed_with_layout<T: ToF32>(
-        data: &[T],
+    pub fn try_new_typed_with_layout<U: Pixel>(
+        data: &[U],
         width: usize,
         height: usize,
         bands: usize,
@@ -322,8 +312,14 @@ impl RasterOwned<f32> {
             return Err(WarpError::SourceShapeMismatch { expected, actual });
         }
 
-        let casted = data.iter().copied().map(ToF32::to_f32).collect();
-        Self::try_new_with_layout(casted, width, height, bands, layout)
+        let shaped =
+            ndarray::ArrayView3::from_shape(shape_for_layout(width, height, bands, layout), data)
+                .expect("typed source shape was validated at construction");
+        let casted = shaped.mapv(|value| T::from_f64(value.to_f64()));
+        Ok(Self {
+            data: casted,
+            layout,
+        })
     }
 }
 
@@ -431,7 +427,7 @@ mod tests {
     #[test]
     fn typed_constructor_supports_f32() {
         let src = [1.0f32, 2.0, 3.0, 4.0];
-        let owned = RasterOwned::try_new_typed(&src, 2, 2, 1).unwrap();
+        let owned = RasterOwned::<f32>::try_new_typed(&src, 2, 2, 1).unwrap();
         assert_eq!(owned.data(), &src);
     }
 
@@ -440,8 +436,8 @@ mod tests {
         let u8_src = [1u8, 2, 3, 4];
         let i16_src = [-1i16, 2, -3, 4];
 
-        let u8_owned = RasterOwned::try_new_typed(&u8_src, 2, 2, 1).unwrap();
-        let i16_owned = RasterOwned::try_new_typed(&i16_src, 2, 2, 1).unwrap();
+        let u8_owned = RasterOwned::<f32>::try_new_typed(&u8_src, 2, 2, 1).unwrap();
+        let i16_owned = RasterOwned::<f32>::try_new_typed(&i16_src, 2, 2, 1).unwrap();
 
         assert_eq!(u8_owned.data(), &[1.0, 2.0, 3.0, 4.0]);
         assert_eq!(i16_owned.data(), &[-1.0, 2.0, -3.0, 4.0]);
@@ -450,14 +446,14 @@ mod tests {
     #[test]
     fn typed_constructor_supports_f64() {
         let src = [1.25f64, 2.5, -3.75, 4.0];
-        let owned = RasterOwned::try_new_typed(&src, 2, 2, 1).unwrap();
+        let owned = RasterOwned::<f32>::try_new_typed(&src, 2, 2, 1).unwrap();
         assert_eq!(owned.data(), &[1.25, 2.5, -3.75, 4.0]);
     }
 
     #[test]
     fn typed_constructor_supports_bool() {
         let src = [true, false, true, false];
-        let owned = RasterOwned::try_new_typed(&src, 2, 2, 1).unwrap();
+        let owned = RasterOwned::<f32>::try_new_typed(&src, 2, 2, 1).unwrap();
         assert_eq!(owned.data(), &[1.0, 0.0, 1.0, 0.0]);
     }
 }

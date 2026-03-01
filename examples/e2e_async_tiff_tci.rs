@@ -104,6 +104,7 @@ mod e2e {
             Resample::Bilinear,
             &dst_to_src,
             nodata,
+            None,
         )?;
         let warp_elapsed = warp_started.elapsed();
 

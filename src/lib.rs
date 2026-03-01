@@ -8,7 +8,7 @@ mod transform;
 mod warp;
 
 pub use affine::Affine2D;
-pub use dtype::{DType, ToF32, TypePolicy};
+pub use dtype::{DType, Pixel, TypePolicy, WorkingType};
 pub use error::WarpError;
 pub use grid::GridSpec;
 pub use planner::{

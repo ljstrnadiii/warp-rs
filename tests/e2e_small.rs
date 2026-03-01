@@ -22,6 +22,7 @@ fn run_fixture(
         resample,
         &IdentityTransform,
         src_nodata,
+        None,
     )
     .unwrap()
     .into_inner()
