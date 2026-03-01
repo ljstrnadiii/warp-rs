@@ -13,7 +13,13 @@ pub enum Resample {
 
 impl Resample {
     /// Currently implemented resampling methods.
-    pub const ALL: [Self; 4] = [Self::Nearest, Self::Bilinear, Self::Cubic, Self::Average];
+    pub const ALL: [Self; 5] = [
+        Self::Nearest,
+        Self::Bilinear,
+        Self::Cubic,
+        Self::Average,
+        Self::Sum,
+    ];
 
     /// Declared resampling methods, including staged/unimplemented variants.
     pub const ALL_DECLARED: [Self; 5] = [
@@ -68,10 +74,6 @@ pub fn reproject(
     src_nodata: Option<f32>,
     nodata_policy: NodataPolicy,
 ) -> Result<RasterOwned, WarpError> {
-    if matches!(resample, Resample::Sum) {
-        return Err(WarpError::UnsupportedResample(resample));
-    }
-
     let inv_src_affine = src_grid
         .affine
         .inverse()
@@ -170,9 +172,10 @@ fn reproject_planar_out(
                         src, src_px_x, src_px_y, src_nodata, out_ptr, plane_size, width, bands, y,
                         x,
                     ),
-                    Resample::Sum => {
-                        unreachable!("unimplemented resamplers are rejected in reproject()")
-                    }
+                    Resample::Sum => sample_sum_planar(
+                        src, src_px_x, src_px_y, src_nodata, out_ptr, plane_size, width, bands, y,
+                        x,
+                    ),
                 },
                 NodataPolicy::PerBandWeighted => {
                     match resample {
@@ -192,9 +195,10 @@ fn reproject_planar_out(
                             src, src_px_x, src_px_y, src_nodata, out_ptr, plane_size, width, bands,
                             y, x, fill,
                         ),
-                        Resample::Sum => {
-                            unreachable!("unimplemented resamplers are rejected in reproject()")
-                        }
+                        Resample::Sum => sample_sum_planar_weighted_per_band(
+                            src, src_px_x, src_px_y, src_nodata, out_ptr, plane_size, width, bands,
+                            y, x, fill,
+                        ),
                     }
                     true
                 }
@@ -660,6 +664,136 @@ fn sample_average_planar_weighted_per_band(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sample_sum_planar(
+    src: RasterView<'_>,
+    px: f64,
+    py: f64,
+    src_nodata: Option<f32>,
+    out_ptr: *mut f32,
+    plane_size: usize,
+    width: usize,
+    bands: usize,
+    y: usize,
+    x: usize,
+) -> bool {
+    let x0 = (px - 0.5).floor() as isize;
+    let y0 = (py - 0.5).floor() as isize;
+    let x1 = x0 + 1;
+    let y1 = y0 + 1;
+
+    if !in_bounds(src, x0, y0)
+        || !in_bounds(src, x1, y0)
+        || !in_bounds(src, x0, y1)
+        || !in_bounds(src, x1, y1)
+    {
+        return false;
+    }
+
+    let x0u = x0 as usize;
+    let x1u = x1 as usize;
+    let y0u = y0 as usize;
+    let y1u = y1 as usize;
+    for band in 0..bands {
+        let v00 = src.data()[src.index(x0u, y0u, band)];
+        let v10 = src.data()[src.index(x1u, y0u, band)];
+        let v01 = src.data()[src.index(x0u, y1u, band)];
+        let v11 = src.data()[src.index(x1u, y1u, band)];
+        if is_nodata(v00, src_nodata)
+            || is_nodata(v10, src_nodata)
+            || is_nodata(v01, src_nodata)
+            || is_nodata(v11, src_nodata)
+        {
+            return false;
+        }
+
+        let dst_idx = band * plane_size + y * width + x;
+        // Safety: each parallel worker owns a unique destination row y, so writes
+        // to (band, y, x) are disjoint across workers.
+        unsafe {
+            *out_ptr.add(dst_idx) = (v00 + v10 + v01 + v11) as f32;
+        }
+    }
+
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_sum_planar_weighted_per_band(
+    src: RasterView<'_>,
+    px: f64,
+    py: f64,
+    src_nodata: Option<f32>,
+    out_ptr: *mut f32,
+    plane_size: usize,
+    width: usize,
+    bands: usize,
+    y: usize,
+    x: usize,
+    fill: f32,
+) {
+    let x0 = (px - 0.5).floor() as isize;
+    let y0 = (py - 0.5).floor() as isize;
+    let x1 = x0 + 1;
+    let y1 = y0 + 1;
+
+    for band in 0..bands {
+        let mut weighted_sum = 0.0f64;
+        let mut weight_sum = 0.0f64;
+        accumulate_weighted_neighbor(
+            src,
+            x0,
+            y0,
+            band,
+            1.0,
+            src_nodata,
+            &mut weighted_sum,
+            &mut weight_sum,
+        );
+        accumulate_weighted_neighbor(
+            src,
+            x1,
+            y0,
+            band,
+            1.0,
+            src_nodata,
+            &mut weighted_sum,
+            &mut weight_sum,
+        );
+        accumulate_weighted_neighbor(
+            src,
+            x0,
+            y1,
+            band,
+            1.0,
+            src_nodata,
+            &mut weighted_sum,
+            &mut weight_sum,
+        );
+        accumulate_weighted_neighbor(
+            src,
+            x1,
+            y1,
+            band,
+            1.0,
+            src_nodata,
+            &mut weighted_sum,
+            &mut weight_sum,
+        );
+        let value = if weight_sum > 0.0 {
+            weighted_sum as f32
+        } else {
+            fill
+        };
+        let dst_idx = band * plane_size + y * width + x;
+        // Safety: each parallel worker owns a unique destination row y, so writes
+        // to (band, y, x) are disjoint across workers.
+        unsafe {
+            *out_ptr.add(dst_idx) = value;
+        }
+    }
+}
+
 fn cubic_support(px: f64, py: f64) -> ([isize; 4], [isize; 4], [f64; 4], [f64; 4]) {
     let sample_x = px - 0.5;
     let sample_y = py - 0.5;
@@ -951,6 +1085,65 @@ mod tests {
     }
 
     #[test]
+    fn sum_center_total() {
+        let src_data = vec![
+            0.0, 10.0, //
+            20.0, 30.0,
+        ];
+        let src = RasterView::try_new(&src_data, 2, 2, 1).unwrap();
+        let src_grid = GridSpec::new(2, 2, Affine2D::identity());
+        let dst_grid = GridSpec::new(1, 1, Affine2D::new(1.0, 0.0, 0.5, 0.0, 1.0, 0.5));
+
+        let out = reproject(
+            src,
+            &src_grid,
+            &dst_grid,
+            Resample::Sum,
+            &crate::IdentityTransform,
+            None,
+        )
+        .unwrap();
+
+        assert!((out.data()[0] - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sum_per_band_weighted_ignores_nodata() {
+        let nodata = -9999.0;
+        let src_data = vec![
+            0.0, 10.0, //
+            nodata, 30.0,
+        ];
+        let src = RasterView::try_new(&src_data, 2, 2, 1).unwrap();
+        let src_grid = GridSpec::new(2, 2, Affine2D::identity());
+        let dst_grid = GridSpec::new(1, 1, Affine2D::new(1.0, 0.0, 0.5, 0.0, 1.0, 0.5));
+
+        let strict = super::reproject(
+            src,
+            &src_grid,
+            &dst_grid,
+            Resample::Sum,
+            &crate::IdentityTransform,
+            Some(nodata),
+            NodataPolicy::PixelStrict,
+        )
+        .unwrap();
+        let weighted = super::reproject(
+            src,
+            &src_grid,
+            &dst_grid,
+            Resample::Sum,
+            &crate::IdentityTransform,
+            Some(nodata),
+            NodataPolicy::PerBandWeighted,
+        )
+        .unwrap();
+
+        assert_eq!(strict.data(), &[nodata]);
+        assert!((weighted.data()[0] - 40.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn bilinear_nodata_propagates() {
         let nodata = -9999.0;
         let src_data = vec![
@@ -996,23 +1189,10 @@ mod tests {
     }
 
     #[test]
-    fn staged_resampler_returns_explicit_error() {
-        let src_data = vec![1.0];
-        let src = RasterView::try_new(&src_data, 1, 1, 1).unwrap();
-        let src_grid = GridSpec::new(1, 1, Affine2D::identity());
-        let dst_grid = GridSpec::new(1, 1, Affine2D::identity());
-
-        let err = reproject(
-            src,
-            &src_grid,
-            &dst_grid,
-            Resample::Sum,
-            &crate::IdentityTransform,
-            None,
-        )
-        .unwrap_err();
-
-        assert!(matches!(err, WarpError::UnsupportedResample(Resample::Sum)));
+    fn all_declared_resamplers_are_implemented() {
+        for method in Resample::ALL_DECLARED {
+            assert!(Resample::ALL.contains(&method));
+        }
     }
 
     #[test]
