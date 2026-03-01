@@ -302,52 +302,20 @@ fn sample_bilinear_planar(
     y: usize,
     x: usize,
 ) -> bool {
-    let x0 = (px - 0.5).floor() as isize;
-    let y0 = (py - 0.5).floor() as isize;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
-
-    if !in_bounds(src, x0, y0)
-        || !in_bounds(src, x1, y0)
-        || !in_bounds(src, x0, y1)
-        || !in_bounds(src, x1, y1)
-    {
-        return false;
-    }
-
-    let x0u = x0 as usize;
-    let x1u = x1 as usize;
-    let y0u = y0 as usize;
-    let y1u = y1 as usize;
-    let dx = (px - 0.5) - x0 as f64;
-    let dy = (py - 0.5) - y0 as f64;
-
-    let w00 = (1.0 - dx) * (1.0 - dy);
-    let w10 = dx * (1.0 - dy);
-    let w01 = (1.0 - dx) * dy;
-    let w11 = dx * dy;
+    let (x0, y0, weights) = bilinear_setup(px, py);
 
     for band in 0..bands {
-        let v00 = src.data()[src.index(x0u, y0u, band)];
-        let v10 = src.data()[src.index(x1u, y0u, band)];
-        let v01 = src.data()[src.index(x0u, y1u, band)];
-        let v11 = src.data()[src.index(x1u, y1u, band)];
-
-        if is_nodata(v00, src_nodata)
-            || is_nodata(v10, src_nodata)
-            || is_nodata(v01, src_nodata)
-            || is_nodata(v11, src_nodata)
-        {
+        let Some((weighted_sum, _)) =
+            sample_2x2_neighborhood(src, x0, y0, band, weights, src_nodata, true)
+        else {
             return false;
-        }
+        };
 
-        let value =
-            (v00 as f64 * w00 + v10 as f64 * w10 + v01 as f64 * w01 + v11 as f64 * w11) as f32;
         let dst_idx = band * plane_size + y * width + x;
         // Safety: each parallel worker owns a unique destination row y, so writes
         // to (band, y, x) are disjoint across workers.
         unsafe {
-            *out_ptr.add(dst_idx) = value;
+            *out_ptr.add(dst_idx) = weighted_sum as f32;
         }
     }
 
@@ -368,62 +336,12 @@ fn sample_bilinear_planar_weighted_per_band(
     x: usize,
     fill: f32,
 ) {
-    let x0 = (px - 0.5).floor() as isize;
-    let y0 = (py - 0.5).floor() as isize;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
-
-    let dx = (px - 0.5) - x0 as f64;
-    let dy = (py - 0.5) - y0 as f64;
-
-    let w00 = (1.0 - dx) * (1.0 - dy);
-    let w10 = dx * (1.0 - dy);
-    let w01 = (1.0 - dx) * dy;
-    let w11 = dx * dy;
+    let (x0, y0, weights) = bilinear_setup(px, py);
 
     for band in 0..bands {
-        let mut weighted_sum = 0.0f64;
-        let mut weight_sum = 0.0f64;
-        accumulate_weighted_neighbor(
-            src,
-            x0,
-            y0,
-            band,
-            w00,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x1,
-            y0,
-            band,
-            w10,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x0,
-            y1,
-            band,
-            w01,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x1,
-            y1,
-            band,
-            w11,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
+        let (weighted_sum, weight_sum) =
+            sample_2x2_neighborhood(src, x0, y0, band, weights, src_nodata, false)
+                .expect("non-strict neighborhood sampling always returns Some");
 
         let value = if weight_sum > 0.0 {
             (weighted_sum / weight_sum) as f32
@@ -437,6 +355,59 @@ fn sample_bilinear_planar_weighted_per_band(
             *out_ptr.add(dst_idx) = value;
         }
     }
+}
+
+fn bilinear_setup(px: f64, py: f64) -> (isize, isize, [f64; 4]) {
+    let x0 = (px - 0.5).floor() as isize;
+    let y0 = (py - 0.5).floor() as isize;
+    let dx = (px - 0.5) - x0 as f64;
+    let dy = (py - 0.5) - y0 as f64;
+    let weights = [
+        (1.0 - dx) * (1.0 - dy), // (x0, y0)
+        dx * (1.0 - dy),         // (x0+1, y0)
+        (1.0 - dx) * dy,         // (x0, y0+1)
+        dx * dy,                 // (x0+1, y0+1)
+    ];
+    (x0, y0, weights)
+}
+
+fn sample_2x2_neighborhood(
+    src: RasterView<'_>,
+    x0: isize,
+    y0: isize,
+    band: usize,
+    weights: [f64; 4],
+    src_nodata: Option<f32>,
+    strict: bool,
+) -> Option<(f64, f64)> {
+    let neighbors = [(x0, y0), (x0 + 1, y0), (x0, y0 + 1), (x0 + 1, y0 + 1)];
+    let mut weighted_sum = 0.0f64;
+    let mut weight_sum = 0.0f64;
+
+    for (idx, &(x, y)) in neighbors.iter().enumerate() {
+        let weight = weights[idx];
+        if !strict && weight == 0.0 {
+            continue;
+        }
+        if !in_bounds(src, x, y) {
+            if strict {
+                return None;
+            }
+            continue;
+        }
+        let value = src.data()[src.index(x as usize, y as usize, band)];
+        if is_nodata(value, src_nodata) {
+            if strict {
+                return None;
+            }
+            continue;
+        }
+
+        weighted_sum += value as f64 * weight;
+        weight_sum += weight;
+    }
+
+    Some((weighted_sum, weight_sum))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -548,39 +519,19 @@ fn sample_average_planar(
 ) -> bool {
     let x0 = (px - 0.5).floor() as isize;
     let y0 = (py - 0.5).floor() as isize;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
-
-    if !in_bounds(src, x0, y0)
-        || !in_bounds(src, x1, y0)
-        || !in_bounds(src, x0, y1)
-        || !in_bounds(src, x1, y1)
-    {
-        return false;
-    }
-
-    let x0u = x0 as usize;
-    let x1u = x1 as usize;
-    let y0u = y0 as usize;
-    let y1u = y1 as usize;
+    let weights = [0.25; 4];
     for band in 0..bands {
-        let v00 = src.data()[src.index(x0u, y0u, band)];
-        let v10 = src.data()[src.index(x1u, y0u, band)];
-        let v01 = src.data()[src.index(x0u, y1u, band)];
-        let v11 = src.data()[src.index(x1u, y1u, band)];
-        if is_nodata(v00, src_nodata)
-            || is_nodata(v10, src_nodata)
-            || is_nodata(v01, src_nodata)
-            || is_nodata(v11, src_nodata)
-        {
+        let Some((weighted_sum, _)) =
+            sample_2x2_neighborhood(src, x0, y0, band, weights, src_nodata, true)
+        else {
             return false;
-        }
+        };
 
         let dst_idx = band * plane_size + y * width + x;
         // Safety: each parallel worker owns a unique destination row y, so writes
         // to (band, y, x) are disjoint across workers.
         unsafe {
-            *out_ptr.add(dst_idx) = ((v00 + v10 + v01 + v11) * 0.25) as f32;
+            *out_ptr.add(dst_idx) = weighted_sum as f32;
         }
     }
 
@@ -603,52 +554,12 @@ fn sample_average_planar_weighted_per_band(
 ) {
     let x0 = (px - 0.5).floor() as isize;
     let y0 = (py - 0.5).floor() as isize;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
+    let weights = [1.0; 4];
 
     for band in 0..bands {
-        let mut weighted_sum = 0.0f64;
-        let mut weight_sum = 0.0f64;
-        accumulate_weighted_neighbor(
-            src,
-            x0,
-            y0,
-            band,
-            1.0,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x1,
-            y0,
-            band,
-            1.0,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x0,
-            y1,
-            band,
-            1.0,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x1,
-            y1,
-            band,
-            1.0,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
+        let (weighted_sum, weight_sum) =
+            sample_2x2_neighborhood(src, x0, y0, band, weights, src_nodata, false)
+                .expect("non-strict neighborhood sampling always returns Some");
 
         let value = if weight_sum > 0.0 {
             (weighted_sum / weight_sum) as f32
@@ -679,39 +590,19 @@ fn sample_sum_planar(
 ) -> bool {
     let x0 = (px - 0.5).floor() as isize;
     let y0 = (py - 0.5).floor() as isize;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
-
-    if !in_bounds(src, x0, y0)
-        || !in_bounds(src, x1, y0)
-        || !in_bounds(src, x0, y1)
-        || !in_bounds(src, x1, y1)
-    {
-        return false;
-    }
-
-    let x0u = x0 as usize;
-    let x1u = x1 as usize;
-    let y0u = y0 as usize;
-    let y1u = y1 as usize;
+    let weights = [1.0; 4];
     for band in 0..bands {
-        let v00 = src.data()[src.index(x0u, y0u, band)];
-        let v10 = src.data()[src.index(x1u, y0u, band)];
-        let v01 = src.data()[src.index(x0u, y1u, band)];
-        let v11 = src.data()[src.index(x1u, y1u, band)];
-        if is_nodata(v00, src_nodata)
-            || is_nodata(v10, src_nodata)
-            || is_nodata(v01, src_nodata)
-            || is_nodata(v11, src_nodata)
-        {
+        let Some((weighted_sum, _)) =
+            sample_2x2_neighborhood(src, x0, y0, band, weights, src_nodata, true)
+        else {
             return false;
-        }
+        };
 
         let dst_idx = band * plane_size + y * width + x;
         // Safety: each parallel worker owns a unique destination row y, so writes
         // to (band, y, x) are disjoint across workers.
         unsafe {
-            *out_ptr.add(dst_idx) = (v00 + v10 + v01 + v11) as f32;
+            *out_ptr.add(dst_idx) = weighted_sum as f32;
         }
     }
 
@@ -734,52 +625,12 @@ fn sample_sum_planar_weighted_per_band(
 ) {
     let x0 = (px - 0.5).floor() as isize;
     let y0 = (py - 0.5).floor() as isize;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
+    let weights = [1.0; 4];
 
     for band in 0..bands {
-        let mut weighted_sum = 0.0f64;
-        let mut weight_sum = 0.0f64;
-        accumulate_weighted_neighbor(
-            src,
-            x0,
-            y0,
-            band,
-            1.0,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x1,
-            y0,
-            band,
-            1.0,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x0,
-            y1,
-            band,
-            1.0,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x1,
-            y1,
-            band,
-            1.0,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
+        let (weighted_sum, weight_sum) =
+            sample_2x2_neighborhood(src, x0, y0, band, weights, src_nodata, false)
+                .expect("non-strict neighborhood sampling always returns Some");
         let value = if weight_sum > 0.0 {
             weighted_sum as f32
         } else {
