@@ -1,3 +1,4 @@
+use ndarray::ArrayView3;
 use rayon::prelude::*;
 
 use crate::{CoordinateTransform, GridSpec, RasterOwned, RasterView, WarpError};
@@ -65,11 +66,14 @@ pub fn reproject(
     dst_to_src: &dyn CoordinateTransform,
     src_nodata: Option<f32>,
 ) -> Result<RasterOwned, WarpError> {
+    let src_bhw = src.as_ndarray_bhw();
+    let bands = src_bhw.dim().0;
+
     let inv_src_affine = src_grid
         .affine
         .inverse()
         .ok_or(WarpError::NonInvertibleSourceAffine)?;
-    if src.bands() == 0 {
+    if bands == 0 {
         return Ok(RasterOwned::from_filled_with_layout(
             dst_grid.width,
             dst_grid.height,
@@ -85,11 +89,11 @@ pub fn reproject(
         dst_grid
             .width
             .saturating_mul(dst_grid.height)
-            .saturating_mul(src.bands())
+            .saturating_mul(bands)
     ];
 
     reproject_planar_out(
-        src,
+        src_bhw,
         dst_grid,
         resample,
         dst_to_src,
@@ -100,14 +104,14 @@ pub fn reproject(
     );
 
     let out_bhw =
-        ndarray::Array3::from_shape_vec((src.bands(), dst_grid.height, dst_grid.width), out_bhw)
+        ndarray::Array3::from_shape_vec((bands, dst_grid.height, dst_grid.width), out_bhw)
             .expect("output buffer shape must match (bands, height, width)");
     Ok(RasterOwned::from_ndarray_bhw(out_bhw, src.layout()))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn reproject_planar_out(
-    src: RasterView<'_>,
+    src: ArrayView3<'_, f32>,
     dst_grid: &GridSpec,
     resample: Resample,
     dst_to_src: &dyn CoordinateTransform,
@@ -118,7 +122,7 @@ fn reproject_planar_out(
 ) {
     let width = dst_grid.width;
     let height = dst_grid.height;
-    let bands = src.bands();
+    let bands = src.dim().0;
     let plane_size = dst_grid.width * dst_grid.height;
     let out_addr = out_data.as_mut_ptr() as usize;
 
@@ -174,7 +178,7 @@ fn reproject_planar_out(
 
 #[allow(clippy::too_many_arguments)]
 fn sample_nearest_planar(
-    src: RasterView<'_>,
+    src: ArrayView3<'_, f32>,
     px: f64,
     py: f64,
     src_nodata: Option<f32>,
@@ -196,7 +200,7 @@ fn sample_nearest_planar(
     let src_x = src_x as usize;
     let src_y = src_y as usize;
     for band in 0..bands {
-        let value = src.data()[src.index(src_x, src_y, band)];
+        let value = src[[band, src_y, src_x]];
         let dst_idx = band * plane_size + dst_y * width + dst_x;
         // Safety: each parallel worker owns a unique destination row y, so writes
         // to (band, y, x) are disjoint across workers.
@@ -212,7 +216,7 @@ fn sample_nearest_planar(
 
 #[allow(clippy::too_many_arguments)]
 fn sample_bilinear_planar(
-    src: RasterView<'_>,
+    src: ArrayView3<'_, f32>,
     px: f64,
     py: f64,
     src_nodata: Option<f32>,
@@ -259,7 +263,7 @@ fn bilinear_setup(px: f64, py: f64) -> (isize, isize, [f64; 4]) {
 }
 
 fn sample_2x2_neighborhood(
-    src: RasterView<'_>,
+    src: ArrayView3<'_, f32>,
     x0: isize,
     y0: isize,
     band: usize,
@@ -278,7 +282,7 @@ fn sample_2x2_neighborhood(
         if !in_bounds(src, x, y) {
             continue;
         }
-        let value = src.data()[src.index(x as usize, y as usize, band)];
+        let value = src[[band, y as usize, x as usize]];
         if is_nodata(value, src_nodata) {
             continue;
         }
@@ -292,7 +296,7 @@ fn sample_2x2_neighborhood(
 
 #[allow(clippy::too_many_arguments)]
 fn sample_cubic_planar(
-    src: RasterView<'_>,
+    src: ArrayView3<'_, f32>,
     px: f64,
     py: f64,
     src_nodata: Option<f32>,
@@ -341,7 +345,7 @@ fn sample_cubic_planar(
 
 #[allow(clippy::too_many_arguments)]
 fn sample_average_planar(
-    src: RasterView<'_>,
+    src: ArrayView3<'_, f32>,
     px: f64,
     py: f64,
     src_nodata: Option<f32>,
@@ -377,7 +381,7 @@ fn sample_average_planar(
 
 #[allow(clippy::too_many_arguments)]
 fn sample_sum_planar(
-    src: RasterView<'_>,
+    src: ArrayView3<'_, f32>,
     px: f64,
     py: f64,
     src_nodata: Option<f32>,
@@ -456,7 +460,7 @@ fn write_planar_fill(
 
 #[allow(clippy::too_many_arguments)]
 fn accumulate_weighted_neighbor(
-    src: RasterView<'_>,
+    src: ArrayView3<'_, f32>,
     x: isize,
     y: isize,
     band: usize,
@@ -469,7 +473,7 @@ fn accumulate_weighted_neighbor(
         return;
     }
 
-    let value = src.data()[src.index(x as usize, y as usize, band)];
+    let value = src[[band, y as usize, x as usize]];
     if is_nodata(value, src_nodata) {
         return;
     }
@@ -478,8 +482,9 @@ fn accumulate_weighted_neighbor(
     *weight_sum += weight;
 }
 
-fn in_bounds(src: RasterView<'_>, x: isize, y: isize) -> bool {
-    x >= 0 && y >= 0 && (x as usize) < src.width() && (y as usize) < src.height()
+fn in_bounds(src: ArrayView3<'_, f32>, x: isize, y: isize) -> bool {
+    let (_, height, width) = src.dim();
+    x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height
 }
 
 fn is_nodata(value: f32, nodata: Option<f32>) -> bool {
