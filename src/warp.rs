@@ -13,7 +13,7 @@ pub enum Resample {
 
 impl Resample {
     /// Currently implemented resampling methods.
-    pub const ALL: [Self; 2] = [Self::Nearest, Self::Bilinear];
+    pub const ALL: [Self; 3] = [Self::Nearest, Self::Bilinear, Self::Cubic];
 
     /// Declared resampling methods, including staged/unimplemented variants.
     pub const ALL_DECLARED: [Self; 5] = [
@@ -68,10 +68,7 @@ pub fn reproject(
     src_nodata: Option<f32>,
     nodata_policy: NodataPolicy,
 ) -> Result<RasterOwned, WarpError> {
-    if matches!(
-        resample,
-        Resample::Cubic | Resample::Average | Resample::Sum
-    ) {
+    if matches!(resample, Resample::Average | Resample::Sum) {
         return Err(WarpError::UnsupportedResample(resample));
     }
 
@@ -165,7 +162,11 @@ fn reproject_planar_out(
                         src, src_px_x, src_px_y, src_nodata, out_ptr, plane_size, width, bands, y,
                         x,
                     ),
-                    Resample::Cubic | Resample::Average | Resample::Sum => {
+                    Resample::Cubic => sample_cubic_planar(
+                        src, src_px_x, src_px_y, src_nodata, out_ptr, plane_size, width, bands, y,
+                        x,
+                    ),
+                    Resample::Average | Resample::Sum => {
                         unreachable!("unimplemented resamplers are rejected in reproject()")
                     }
                 },
@@ -179,7 +180,11 @@ fn reproject_planar_out(
                             src, src_px_x, src_px_y, src_nodata, out_ptr, plane_size, width, bands,
                             y, x, fill,
                         ),
-                        Resample::Cubic | Resample::Average | Resample::Sum => {
+                        Resample::Cubic => sample_cubic_planar_weighted_per_band(
+                            src, src_px_x, src_px_y, src_nodata, out_ptr, plane_size, width, bands,
+                            y, x, fill,
+                        ),
+                        Resample::Average | Resample::Sum => {
                             unreachable!("unimplemented resamplers are rejected in reproject()")
                         }
                     }
@@ -423,6 +428,124 @@ fn sample_bilinear_planar_weighted_per_band(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn sample_cubic_planar(
+    src: RasterView<'_>,
+    px: f64,
+    py: f64,
+    src_nodata: Option<f32>,
+    out_ptr: *mut f32,
+    plane_size: usize,
+    width: usize,
+    bands: usize,
+    y: usize,
+    x: usize,
+) -> bool {
+    let (xs, ys, wx, wy) = cubic_support(px, py);
+
+    for band in 0..bands {
+        let mut weighted_sum = 0.0f64;
+        for (j, &src_y) in ys.iter().enumerate() {
+            for (i, &src_x) in xs.iter().enumerate() {
+                let weight = wx[i] * wy[j];
+                if weight == 0.0 {
+                    continue;
+                }
+                if !in_bounds(src, src_x, src_y) {
+                    return false;
+                }
+                let value = src.data()[src.index(src_x as usize, src_y as usize, band)];
+                if is_nodata(value, src_nodata) {
+                    return false;
+                }
+                weighted_sum += value as f64 * weight;
+            }
+        }
+
+        let dst_idx = band * plane_size + y * width + x;
+        // Safety: each parallel worker owns a unique destination row y, so writes
+        // to (band, y, x) are disjoint across workers.
+        unsafe {
+            *out_ptr.add(dst_idx) = weighted_sum as f32;
+        }
+    }
+
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_cubic_planar_weighted_per_band(
+    src: RasterView<'_>,
+    px: f64,
+    py: f64,
+    src_nodata: Option<f32>,
+    out_ptr: *mut f32,
+    plane_size: usize,
+    width: usize,
+    bands: usize,
+    y: usize,
+    x: usize,
+    fill: f32,
+) {
+    let (xs, ys, wx, wy) = cubic_support(px, py);
+
+    for band in 0..bands {
+        let mut weighted_sum = 0.0f64;
+        let mut weight_sum = 0.0f64;
+        for (j, &src_y) in ys.iter().enumerate() {
+            for (i, &src_x) in xs.iter().enumerate() {
+                accumulate_weighted_neighbor(
+                    src,
+                    src_x,
+                    src_y,
+                    band,
+                    wx[i] * wy[j],
+                    src_nodata,
+                    &mut weighted_sum,
+                    &mut weight_sum,
+                );
+            }
+        }
+
+        let value = if weight_sum.abs() > 1e-12 {
+            (weighted_sum / weight_sum) as f32
+        } else {
+            fill
+        };
+
+        let dst_idx = band * plane_size + y * width + x;
+        // Safety: each parallel worker owns a unique destination row y, so writes
+        // to (band, y, x) are disjoint across workers.
+        unsafe {
+            *out_ptr.add(dst_idx) = value;
+        }
+    }
+}
+
+fn cubic_support(px: f64, py: f64) -> ([isize; 4], [isize; 4], [f64; 4], [f64; 4]) {
+    let sample_x = px - 0.5;
+    let sample_y = py - 0.5;
+    let x_base = sample_x.floor() as isize;
+    let y_base = sample_y.floor() as isize;
+
+    let xs = [x_base - 1, x_base, x_base + 1, x_base + 2];
+    let ys = [y_base - 1, y_base, y_base + 1, y_base + 2];
+    let wx = xs.map(|x| cubic_weight(sample_x - x as f64));
+    let wy = ys.map(|y| cubic_weight(sample_y - y as f64));
+    (xs, ys, wx, wy)
+}
+
+fn cubic_weight(distance: f64) -> f64 {
+    let t = distance.abs();
+    if t <= 1.0 {
+        ((1.5 * t - 2.5) * t) * t + 1.0
+    } else if t < 2.0 {
+        ((-0.5 * t + 2.5) * t - 4.0) * t + 2.0
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_planar_fill(
     out_ptr: *mut f32,
     plane_size: usize,
@@ -575,6 +698,61 @@ mod tests {
     }
 
     #[test]
+    fn cubic_linear_surface_interpolates_expected_value() {
+        let mut src_data = Vec::with_capacity(36);
+        for y in 0..6 {
+            for x in 0..6 {
+                src_data.push(x as f32 + 2.0 * y as f32);
+            }
+        }
+
+        let src = RasterView::try_new(&src_data, 6, 6, 1).unwrap();
+        let src_grid = GridSpec::new(6, 6, Affine2D::identity());
+        // Produces source pixel coordinate px=2.75, py=2.75 => sample at (2.25, 2.25)
+        let dst_grid = GridSpec::new(1, 1, Affine2D::new(1.0, 0.0, 2.25, 0.0, 1.0, 2.25));
+
+        let out = reproject(
+            src,
+            &src_grid,
+            &dst_grid,
+            Resample::Cubic,
+            &crate::IdentityTransform,
+            None,
+        )
+        .unwrap();
+
+        assert!((out.data()[0] - 6.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cubic_nodata_propagates() {
+        let nodata = -9999.0;
+        let mut src_data = Vec::with_capacity(36);
+        for y in 0..6 {
+            for x in 0..6 {
+                src_data.push(x as f32 + 2.0 * y as f32);
+            }
+        }
+        src_data[2 * 6 + 2] = nodata;
+
+        let src = RasterView::try_new(&src_data, 6, 6, 1).unwrap();
+        let src_grid = GridSpec::new(6, 6, Affine2D::identity());
+        let dst_grid = GridSpec::new(1, 1, Affine2D::new(1.0, 0.0, 2.25, 0.0, 1.0, 2.25));
+
+        let out = reproject(
+            src,
+            &src_grid,
+            &dst_grid,
+            Resample::Cubic,
+            &crate::IdentityTransform,
+            Some(nodata),
+        )
+        .unwrap();
+
+        assert_eq!(out.data(), &[nodata]);
+    }
+
+    #[test]
     fn bilinear_nodata_propagates() {
         let nodata = -9999.0;
         let src_data = vec![
@@ -630,7 +808,7 @@ mod tests {
             src,
             &src_grid,
             &dst_grid,
-            Resample::Cubic,
+            Resample::Average,
             &crate::IdentityTransform,
             None,
         )
@@ -638,7 +816,7 @@ mod tests {
 
         assert!(matches!(
             err,
-            WarpError::UnsupportedResample(Resample::Cubic)
+            WarpError::UnsupportedResample(Resample::Average)
         ));
     }
 
