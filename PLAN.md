@@ -1,89 +1,156 @@
-# warp-rs Integration + Ndarray Migration Plan
+# warp-rs Integration + Incremental Commit Plan
 
 ## Summary
 - Align `warp-rs` interfaces with `async-tiff`, `async-geotiff`, and `mosaic-index-core`.
-- Migrate toward an `ndarray`-centric internal model with canonical `(bands, height, width)` ordering.
-- Expand dtype and resampling support in GDAL-inspired phases.
-- Keep architecture open for future kernel-level performance upgrades.
+- Move to an `ndarray`-first internal model with canonical `(bands, height, width)` ordering.
+- Expand non-complex dtype support and resampling support in strictly separated commits.
+- Keep implementation lean and avoid duplicate pathways.
 
 ## Current Decisions
 - Track sibling repository `main` branches first.
-- Break API now on `main` where needed (no long dual-API transition).
+- Backward compatibility is not required for this effort.
 - Defer Python bindings for now.
 - Start with non-complex dtypes.
-- First resampling expansion after baseline: `Cubic`, `Average`, `Sum`.
-- Validity phase target: nodata + mask semantics first (alpha later).
+- First resampling additions are `Cubic`, `Average`, and `Sum`.
+- Keep review slices small and unmixed.
 
-## Integration Constraints Observed
-- `warp-rs` is currently `f32`-only and uses explicit chunky/planar indexing.
-- `mosaic-index-core` currently casts all source arrays to `f32`, which blocks typed output pathways.
-- `async-tiff` already exposes rich typed arrays and optional ndarray integration.
-- Existing planner/cache abstractions already map well to tiled and planar TIFF layouts.
+## Commit Strategy (No Mixed Concerns)
+1. Commit order is `ndarray -> dtypes -> resampling`.
+2. Dtype commits are by family.
+3. Resampling commits are one algorithm per commit.
+4. Each commit must pass `cargo check` and `cargo test`.
+5. A commit should change one concern only.
 
 ## Ndarray Performance Context
 
-### Where ndarray helps immediately
-- Safer multidimensional semantics (`ArrayView3` / `Array3`) and fewer indexing bugs.
-- Better interoperability with existing Rust and Python numerical tooling.
-- Reusable axis transforms and views for layout adaptation.
+### Where ndarray helps
+- Safer multidimensional semantics (`ArrayView3` and `Array3`).
+- Cleaner canonical data model and fewer indexing bugs.
+- Better interop with Rust and Python numeric stacks.
 
-### Where ndarray is not automatically a speedup
-- Warp/reprojection is mostly gather/scatter + transform math, not dense GEMM.
-- BLAS acceleration generally helps dot/matmul-heavy paths, not irregular sampling loops.
+### Where ndarray is not an automatic speedup
+- Warp kernels are gather/scatter heavy, not dense matrix multiplication.
+- BLAS is usually not the main accelerator for reprojection sampling loops.
 
-### ndarray feature-flag strategy for this crate
-- `ndarray` base integration: enabled for core array abstractions.
-- `ndarray/rayon`: useful when using ndarray parallel iterators.
-- `ndarray/matrixmultiply-threading`: only useful for heavy matrixmultiply usage; can oversubscribe if combined with Rayon in hot paths.
-- `ndarray/blas`: opt-in only, never default.
-  - Requires external BLAS linkage strategy.
-  - Best for explicit linear algebra kernels; likely low impact on core warp kernels.
-- `ndarray/serde` and `ndarray/approx`: optional utility/testing features.
+### Feature policy
+- `ndarray` is core.
+- Optional add-ons remain opt-in.
+- `ndarray/rayon` for ndarray-side parallel iterators when useful.
+- `ndarray/matrixmultiply-threading` only if matrixmultiply-heavy paths are introduced.
+- `ndarray/blas` opt-in only.
+- `ndarray/serde` and `ndarray/approx` are utility/testing features.
 
 ### Practical performance policy
-- Keep canonical contiguous `(B,H,W)` buffers in hot kernels.
-- Normalize/adapt layout only at boundaries.
-- Prefer explicit kernel loops over generic iterator chains in critical sections.
-- Avoid nested threading oversubscription (`Rayon` + BLAS/threaded matmul simultaneously).
+- Canonical contiguous `(B,H,W)` for hot kernels.
+- Layout conversion only at boundaries.
+- Avoid nested threading oversubscription (`Rayon` plus threaded BLAS/matrixmultiply).
 
 ## Public API Direction
-- Introduce explicit output dtype + working dtype policy (GDAL-like `-ot` / `-wt` split).
-- Expand `Resample` enum broadly, with phased implementation and explicit unsupported errors.
-- Introduce validity policy controls to support multiband nodata unification behavior.
-- Move toward canonical output ordering with adapters for chunky/planar interop.
+- Canonical internal representation is ndarray BHW.
+- Boundary adapters remain for chunky and planar interop.
+- Introduce output dtype and working dtype policy.
+- Expand `Resample` enum with explicit unsupported errors for staged methods.
+- Extend nodata and mask validity policy in phases.
 
-## Phased Implementation
+## Phased Implementation and Commit Map
 
 ### Phase 0: Contracts and docs
-- Write integration contract for shape/dtype/validity/resampling semantics.
-- Document expected behavior against sibling repos and GDAL references.
+- Commit scope: planning/docs only.
+- Contents:
+  - integration contract for shape, dtype, validity, and resampling semantics
+  - commit slicing and acceptance gates documented
 
-### Phase 1: Ndarray foundation
-- Add ndarray adapters and canonical axis conversion utilities.
-- Keep existing behavior working while introducing canonical BHW pathways.
+### Phase 1: Ndarray dependency/core switch
+- Commit scope: dependency and feature policy only.
+- Contents:
+  - make ndarray core
+  - keep optional ndarray add-ons
+- Rule: no kernel logic changes in this commit.
 
-### Phase 2: Dtypes
-- Add non-complex dtype surface (`u8/i8/u16/i16/u32/i32/u64/i64/f32/f64/bool`).
-- Implement output-vs-working type policy.
+### Phase 2: Ndarray raster foundation
+- Commit scope: raster abstractions only.
+- Contents:
+  - canonical BHW adapters and constructors
+  - lean conversion paths for chunky and planar boundaries
+- Rule: no dtype expansion and no new resampling behavior.
 
-### Phase 3: Validity model
-- Add nodata + mask model with multiband unification policy options.
+### Phase 3: Ndarray-first warp kernel path
+- Commit scope: warp implementation only.
+- Contents:
+  - migrate to one canonical ndarray-driven kernel path
+  - remove duplicated layout-specific algorithm implementations where possible
+- Rule: preserve behavior for currently implemented methods (`Nearest`, `Bilinear`).
 
-### Phase 4: Resampling expansion
-- Implement `Cubic`, `Average`, `Sum`.
-- Follow with `CubicSpline`, `Lanczos`, and additional statistical modes.
+### Phase 4: Dtype scaffolding
+- Commit scope: dtype API surface and conversion policy only.
+- Contents:
+  - dtype descriptors
+  - output dtype vs working dtype policy
+- Rule: no new dtype families fully enabled yet.
 
-### Phase 5: Test simplification
-- Use small deterministic fixtures (including async-tiff fixture set where possible).
-- Check in generated GDAL artifacts for parity tests.
+### Phase 5: Integer dtype family
+- Commit scope: integer dtypes only.
+- Contents:
+  - `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`
+  - conversion tests and edge-case handling
 
-### Phase 6: Performance upgrades
-- Isolate kernel interfaces for SIMD and alternate execution backends.
-- Add benchmark matrix across dtype/resample/validity combinations.
+### Phase 6: Floating dtype family
+- Commit scope: floating dtypes only.
+- Contents:
+  - `f32`, `f64`
+  - precision behavior and conversion tests
+
+### Phase 7: Bool dtype
+- Commit scope: bool dtype only.
+- Contents:
+  - `bool` support and explicit behavior docs/tests
+
+### Phase 8: Resampling scaffolding
+- Commit scope: enum and explicit unsupported behavior only.
+- Contents:
+  - declare staged resamplers
+  - planner support radius placeholders
+  - `UnsupportedResample` error path
+- Rule: no new algorithm kernels yet.
+
+### Phase 9: Cubic
+- Commit scope: `Cubic` implementation only.
+- Contents:
+  - kernel logic and algorithm-specific tests
+
+### Phase 10: Average
+- Commit scope: `Average` implementation only.
+- Contents:
+  - kernel logic and algorithm-specific tests
+
+### Phase 11: Sum
+- Commit scope: `Sum` implementation only.
+- Contents:
+  - kernel logic and algorithm-specific tests
+
+### Phase 12+: Additional resamplers
+- Commit scope: one algorithm per commit.
+- Candidates:
+  - `CubicSpline`
+  - `Lanczos`
+  - additional statistical modes
+
+### Phase 13: E2E test simplification
+- Commit scope: tests/fixtures only.
+- Contents:
+  - small deterministic fixtures
+  - simpler harness
+  - optional GDAL parity artifacts
+
+### Phase 14: Performance upgrades
+- Commit scope: performance infrastructure only.
+- Contents:
+  - kernel interface seams for SIMD or backend swaps
+  - benchmark matrix by dtype, resampler, and validity mode
 
 ## Test and Acceptance Criteria
-- `cargo check` and core tests pass in `warp-rs`.
-- ndarray adapters round-trip across chunky/planar correctly.
-- New resampling enum variants compile and fail explicitly if unimplemented.
-- Bench and examples remain functional for implemented methods.
-- Integration smoke tests with sibling repos remain green.
+- `cargo check` and `cargo test` pass at every phase.
+- ndarray adapters round-trip correctly across chunky and planar boundaries.
+- dtype phases include conversion and nodata behavior tests.
+- resampling phases include per-algorithm correctness and nodata policy tests.
+- no commit mixes ndarray core migration, dtype expansion, and new resampling behavior together.
