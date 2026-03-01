@@ -1,4 +1,5 @@
 mod affine;
+mod dtype;
 mod error;
 mod grid;
 mod planner;
@@ -7,6 +8,7 @@ mod transform;
 mod warp;
 
 pub use affine::Affine2D;
+pub use dtype::{DType, ToF32, TypePolicy};
 pub use error::WarpError;
 pub use grid::GridSpec;
 pub use planner::{

@@ -322,6 +322,10 @@ fn estimate_source_window(
     let support = match resample {
         Resample::Nearest => 0.5,
         Resample::Bilinear => 1.0,
+        // Conservative placeholder support for staged methods.
+        // Average/Sum support is scale-dependent in full implementations.
+        Resample::Cubic => 2.0,
+        Resample::Average | Resample::Sum => 1.0,
     };
 
     let src_x0 = (min_px - support).floor() as isize;

@@ -1,21 +1,43 @@
 use rayon::prelude::*;
 
-use crate::{CoordinateTransform, GridSpec, RasterLayout, RasterOwned, RasterView, WarpError};
+use crate::{CoordinateTransform, GridSpec, RasterOwned, RasterView, WarpError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resample {
     Nearest,
     Bilinear,
+    Cubic,
+    Average,
+    Sum,
 }
 
 impl Resample {
+    /// Currently implemented resampling methods.
     pub const ALL: [Self; 2] = [Self::Nearest, Self::Bilinear];
+
+    /// Declared resampling methods, including staged/unimplemented variants.
+    pub const ALL_DECLARED: [Self; 5] = [
+        Self::Nearest,
+        Self::Bilinear,
+        Self::Cubic,
+        Self::Average,
+        Self::Sum,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Nearest => "Nearest",
             Self::Bilinear => "Bilinear",
+            Self::Cubic => "Cubic",
+            Self::Average => "Average",
+            Self::Sum => "Sum",
         }
+    }
+}
+
+impl std::fmt::Display for Resample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -46,6 +68,13 @@ pub fn reproject(
     src_nodata: Option<f32>,
     nodata_policy: NodataPolicy,
 ) -> Result<RasterOwned, WarpError> {
+    if matches!(
+        resample,
+        Resample::Cubic | Resample::Average | Resample::Sum
+    ) {
+        return Err(WarpError::UnsupportedResample(resample));
+    }
+
     let inv_src_affine = src_grid
         .affine
         .inverse()
@@ -61,114 +90,30 @@ pub fn reproject(
     }
 
     let fill = src_nodata.unwrap_or(f32::NAN);
-    let mut out = RasterOwned::from_filled_with_layout(
-        dst_grid.width,
-        dst_grid.height,
-        src.bands(),
+    let mut out_bhw = vec![
+        fill;
+        dst_grid
+            .width
+            .saturating_mul(dst_grid.height)
+            .saturating_mul(src.bands())
+    ];
+
+    reproject_planar_out(
+        src,
+        dst_grid,
+        resample,
+        nodata_policy,
+        dst_to_src,
+        src_nodata,
+        inv_src_affine,
         fill,
-        src.layout(),
+        &mut out_bhw,
     );
-    let out_data = out.data_mut();
 
-    match src.layout() {
-        RasterLayout::Chunky => reproject_chunky_out(
-            src,
-            dst_grid,
-            resample,
-            nodata_policy,
-            dst_to_src,
-            src_nodata,
-            inv_src_affine,
-            fill,
-            out_data,
-        ),
-        RasterLayout::Planar => reproject_planar_out(
-            src,
-            dst_grid,
-            resample,
-            nodata_policy,
-            dst_to_src,
-            src_nodata,
-            inv_src_affine,
-            fill,
-            out_data,
-        ),
-    }
-
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn reproject_chunky_out(
-    src: RasterView<'_>,
-    dst_grid: &GridSpec,
-    resample: Resample,
-    nodata_policy: NodataPolicy,
-    dst_to_src: &dyn CoordinateTransform,
-    src_nodata: Option<f32>,
-    inv_src_affine: crate::Affine2D,
-    fill: f32,
-    out_data: &mut [f32],
-) {
-    let bands = src.bands();
-    let row_width = dst_grid.width * bands;
-    out_data
-        .par_chunks_mut(row_width)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let y_center = y as f64 + 0.5;
-            let mut world_x = dst_grid
-                .affine
-                .a
-                .mul_add(0.5, dst_grid.affine.b.mul_add(y_center, dst_grid.affine.c));
-            let mut world_y = dst_grid
-                .affine
-                .d
-                .mul_add(0.5, dst_grid.affine.e.mul_add(y_center, dst_grid.affine.f));
-
-            for x in 0..dst_grid.width {
-                let base = x * src.bands();
-
-                let Some((src_world_x, src_world_y)) = dst_to_src.transform(world_x, world_y)
-                else {
-                    write_fill(row, base, bands, fill);
-                    world_x += dst_grid.affine.a;
-                    world_y += dst_grid.affine.d;
-                    continue;
-                };
-
-                let (src_px_x, src_px_y) = inv_src_affine.map(src_world_x, src_world_y);
-
-                let ok = match nodata_policy {
-                    NodataPolicy::PixelStrict => match resample {
-                        Resample::Nearest => {
-                            sample_nearest(src, src_px_x, src_px_y, src_nodata, row, base)
-                        }
-                        Resample::Bilinear => {
-                            sample_bilinear(src, src_px_x, src_px_y, src_nodata, row, base)
-                        }
-                    },
-                    NodataPolicy::PerBandWeighted => {
-                        match resample {
-                            Resample::Nearest => sample_nearest_per_band(
-                                src, src_px_x, src_px_y, src_nodata, row, base, fill,
-                            ),
-                            Resample::Bilinear => sample_bilinear_weighted_per_band(
-                                src, src_px_x, src_px_y, src_nodata, row, base, fill,
-                            ),
-                        }
-                        true
-                    }
-                };
-
-                if !ok {
-                    write_fill(row, base, bands, fill);
-                }
-
-                world_x += dst_grid.affine.a;
-                world_y += dst_grid.affine.d;
-            }
-        });
+    let out_bhw =
+        ndarray::Array3::from_shape_vec((src.bands(), dst_grid.height, dst_grid.width), out_bhw)
+            .expect("output buffer shape must match (bands, height, width)");
+    Ok(RasterOwned::from_ndarray_bhw(out_bhw, src.layout()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -220,6 +165,9 @@ fn reproject_planar_out(
                         src, src_px_x, src_px_y, src_nodata, out_ptr, plane_size, width, bands, y,
                         x,
                     ),
+                    Resample::Cubic | Resample::Average | Resample::Sum => {
+                        unreachable!("unimplemented resamplers are rejected in reproject()")
+                    }
                 },
                 NodataPolicy::PerBandWeighted => {
                     match resample {
@@ -231,6 +179,9 @@ fn reproject_planar_out(
                             src, src_px_x, src_px_y, src_nodata, out_ptr, plane_size, width, bands,
                             y, x, fill,
                         ),
+                        Resample::Cubic | Resample::Average | Resample::Sum => {
+                            unreachable!("unimplemented resamplers are rejected in reproject()")
+                        }
                     }
                     true
                 }
@@ -244,192 +195,6 @@ fn reproject_planar_out(
             world_y += dst_grid.affine.d;
         }
     });
-}
-
-fn sample_nearest(
-    src: RasterView<'_>,
-    px: f64,
-    py: f64,
-    src_nodata: Option<f32>,
-    out: &mut [f32],
-    base: usize,
-) -> bool {
-    // `px`/`py` are source pixel coordinates evaluated at destination pixel centers.
-    // For nearest, this matches choosing the source pixel containing that point.
-    let x = px.floor() as isize;
-    let y = py.floor() as isize;
-    if !in_bounds(src, x, y) {
-        return false;
-    }
-
-    let x = x as usize;
-    let y = y as usize;
-    for band in 0..src.bands() {
-        let value = src.data()[src.index(x, y, band)];
-        if is_nodata(value, src_nodata) {
-            return false;
-        }
-        out[base + band] = value;
-    }
-    true
-}
-
-fn sample_bilinear(
-    src: RasterView<'_>,
-    px: f64,
-    py: f64,
-    src_nodata: Option<f32>,
-    out: &mut [f32],
-    base: usize,
-) -> bool {
-    // GDAL-like center semantics: transformed coordinates refer to pixel/line space
-    // with samples evaluated at destination pixel centers.
-    let x0 = (px - 0.5).floor() as isize;
-    let y0 = (py - 0.5).floor() as isize;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
-
-    if !in_bounds(src, x0, y0)
-        || !in_bounds(src, x1, y0)
-        || !in_bounds(src, x0, y1)
-        || !in_bounds(src, x1, y1)
-    {
-        return false;
-    }
-
-    let x0u = x0 as usize;
-    let x1u = x1 as usize;
-    let y0u = y0 as usize;
-    let y1u = y1 as usize;
-    let dx = (px - 0.5) - x0 as f64;
-    let dy = (py - 0.5) - y0 as f64;
-
-    let w00 = (1.0 - dx) * (1.0 - dy);
-    let w10 = dx * (1.0 - dy);
-    let w01 = (1.0 - dx) * dy;
-    let w11 = dx * dy;
-
-    for band in 0..src.bands() {
-        let v00 = src.data()[src.index(x0u, y0u, band)];
-        let v10 = src.data()[src.index(x1u, y0u, band)];
-        let v01 = src.data()[src.index(x0u, y1u, band)];
-        let v11 = src.data()[src.index(x1u, y1u, band)];
-
-        if is_nodata(v00, src_nodata)
-            || is_nodata(v10, src_nodata)
-            || is_nodata(v01, src_nodata)
-            || is_nodata(v11, src_nodata)
-        {
-            return false;
-        }
-
-        out[base + band] =
-            (v00 as f64 * w00 + v10 as f64 * w10 + v01 as f64 * w01 + v11 as f64 * w11) as f32;
-    }
-
-    true
-}
-
-fn sample_nearest_per_band(
-    src: RasterView<'_>,
-    px: f64,
-    py: f64,
-    src_nodata: Option<f32>,
-    out: &mut [f32],
-    base: usize,
-    fill: f32,
-) {
-    let src_x = px.floor() as isize;
-    let src_y = py.floor() as isize;
-    if !in_bounds(src, src_x, src_y) {
-        write_fill(out, base, src.bands(), fill);
-        return;
-    }
-
-    let src_x = src_x as usize;
-    let src_y = src_y as usize;
-    for band in 0..src.bands() {
-        let value = src.data()[src.index(src_x, src_y, band)];
-        out[base + band] = if is_nodata(value, src_nodata) {
-            fill
-        } else {
-            value
-        };
-    }
-}
-
-fn sample_bilinear_weighted_per_band(
-    src: RasterView<'_>,
-    px: f64,
-    py: f64,
-    src_nodata: Option<f32>,
-    out: &mut [f32],
-    base: usize,
-    fill: f32,
-) {
-    let x0 = (px - 0.5).floor() as isize;
-    let y0 = (py - 0.5).floor() as isize;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
-
-    let dx = (px - 0.5) - x0 as f64;
-    let dy = (py - 0.5) - y0 as f64;
-
-    let w00 = (1.0 - dx) * (1.0 - dy);
-    let w10 = dx * (1.0 - dy);
-    let w01 = (1.0 - dx) * dy;
-    let w11 = dx * dy;
-
-    for band in 0..src.bands() {
-        let mut weighted_sum = 0.0f64;
-        let mut weight_sum = 0.0f64;
-        accumulate_weighted_neighbor(
-            src,
-            x0,
-            y0,
-            band,
-            w00,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x1,
-            y0,
-            band,
-            w10,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x0,
-            y1,
-            band,
-            w01,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-        accumulate_weighted_neighbor(
-            src,
-            x1,
-            y1,
-            band,
-            w11,
-            src_nodata,
-            &mut weighted_sum,
-            &mut weight_sum,
-        );
-
-        out[base + band] = if weight_sum > 0.0 {
-            (weighted_sum / weight_sum) as f32
-        } else {
-            fill
-        };
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -705,12 +470,6 @@ fn in_bounds(src: RasterView<'_>, x: isize, y: isize) -> bool {
     x >= 0 && y >= 0 && (x as usize) < src.width() && (y as usize) < src.height()
 }
 
-fn write_fill(dst: &mut [f32], start: usize, bands: usize, fill: f32) {
-    for value in &mut dst[start..start + bands] {
-        *value = fill;
-    }
-}
-
 fn is_nodata(value: f32, nodata: Option<f32>) -> bool {
     match nodata {
         None => false,
@@ -723,6 +482,7 @@ fn is_nodata(value: f32, nodata: Option<f32>) -> bool {
 mod tests {
     use super::*;
     use crate::Affine2D;
+    use crate::RasterLayout;
 
     fn reproject(
         src: RasterView<'_>,
@@ -857,6 +617,29 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, WarpError::NonInvertibleSourceAffine));
+    }
+
+    #[test]
+    fn staged_resampler_returns_explicit_error() {
+        let src_data = vec![1.0];
+        let src = RasterView::try_new(&src_data, 1, 1, 1).unwrap();
+        let src_grid = GridSpec::new(1, 1, Affine2D::identity());
+        let dst_grid = GridSpec::new(1, 1, Affine2D::identity());
+
+        let err = reproject(
+            src,
+            &src_grid,
+            &dst_grid,
+            Resample::Cubic,
+            &crate::IdentityTransform,
+            None,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            WarpError::UnsupportedResample(Resample::Cubic)
+        ));
     }
 
     #[test]

@@ -11,6 +11,12 @@ pub enum WarpError {
     #[error("source affine transform is non-invertible")]
     NonInvertibleSourceAffine,
 
+    #[error("working dtype {0} is not supported yet")]
+    UnsupportedWorkingDType(crate::DType),
+
+    #[error("resampling method {0} is declared but not implemented yet")]
+    UnsupportedResample(crate::warp::Resample),
+
     #[error("failed to construct PROJ transform: {0}")]
     #[cfg(feature = "proj")]
     ProjCreate(String),
