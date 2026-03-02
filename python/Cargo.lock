@@ -352,6 +352,7 @@ name = "py-warp-rs"
 version = "0.1.0"
 dependencies = [
  "pyo3",
+ "rayon",
  "warp-rs",
 ]
 

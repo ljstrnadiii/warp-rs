@@ -89,6 +89,7 @@ def reproject(
     resample: Resample | str = Resample.NEAREST,
     src_nodata: float | None = None,
     working: WorkingDType | None = None,
+    num_threads: int | None = None,
 ) -> npt.NDArray[_Scalar]:
     """Reproject and resample an array in ``(bands, height, width)`` order.
 
@@ -115,6 +116,9 @@ def reproject(
     working : numpy dtype, optional
         Working precision for accumulation. Use ``None`` for auto selection,
         or pass ``np.float32`` / ``np.float64`` (or equivalent ``np.dtype``).
+    num_threads : int, optional
+        Optional per-call Rayon thread count. ``None`` uses the existing
+        default/global Rayon configuration.
 
     Returns
     -------
@@ -149,6 +153,7 @@ def reproject(
             resample=resample_name,
             src_nodata=src_nodata,
             working=working_name,
+            num_threads=num_threads,
         ),
     )
 

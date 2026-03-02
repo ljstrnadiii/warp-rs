@@ -31,4 +31,5 @@ def reproject(
     resample: Resample | str = ...,
     src_nodata: float | None = ...,
     working: WorkingDType | None = ...,
+    num_threads: int | None = ...,
 ) -> npt.NDArray[_Scalar]: ...

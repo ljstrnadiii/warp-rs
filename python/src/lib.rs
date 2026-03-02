@@ -2,6 +2,7 @@ use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyImportError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyModule};
+use rayon::ThreadPoolBuilder;
 
 use warp_rs::{
     Affine2D, GridSpec, Pixel, ProjTransform, RasterView, Resample, WorkingType,
@@ -21,6 +22,7 @@ use warp_rs::{
     resample = "nearest",
     src_nodata = None,
     working = "auto",
+    num_threads = None,
 ))]
 fn reproject(
     py: Python<'_>,
@@ -34,6 +36,7 @@ fn reproject(
     resample: &str,
     src_nodata: Option<f64>,
     working: &str,
+    num_threads: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
     let resample = parse_resample(resample)?;
     let working = parse_working_type(working)?;
@@ -41,62 +44,162 @@ fn reproject(
     let dst_affine = affine_from_array(dst_affine);
 
     if let Some(result) = try_reproject_dtype::<f32>(
-        py, data, src_affine, dst_affine, dst_width, dst_height, src_crs, dst_crs, resample,
-        src_nodata, working,
+        py,
+        data,
+        src_affine,
+        dst_affine,
+        dst_width,
+        dst_height,
+        src_crs,
+        dst_crs,
+        resample,
+        src_nodata,
+        working,
+        num_threads,
     )? {
         return Ok(result);
     }
     if let Some(result) = try_reproject_dtype::<f64>(
-        py, data, src_affine, dst_affine, dst_width, dst_height, src_crs, dst_crs, resample,
-        src_nodata, working,
+        py,
+        data,
+        src_affine,
+        dst_affine,
+        dst_width,
+        dst_height,
+        src_crs,
+        dst_crs,
+        resample,
+        src_nodata,
+        working,
+        num_threads,
     )? {
         return Ok(result);
     }
     if let Some(result) = try_reproject_dtype::<u8>(
-        py, data, src_affine, dst_affine, dst_width, dst_height, src_crs, dst_crs, resample,
-        src_nodata, working,
+        py,
+        data,
+        src_affine,
+        dst_affine,
+        dst_width,
+        dst_height,
+        src_crs,
+        dst_crs,
+        resample,
+        src_nodata,
+        working,
+        num_threads,
     )? {
         return Ok(result);
     }
     if let Some(result) = try_reproject_dtype::<i8>(
-        py, data, src_affine, dst_affine, dst_width, dst_height, src_crs, dst_crs, resample,
-        src_nodata, working,
+        py,
+        data,
+        src_affine,
+        dst_affine,
+        dst_width,
+        dst_height,
+        src_crs,
+        dst_crs,
+        resample,
+        src_nodata,
+        working,
+        num_threads,
     )? {
         return Ok(result);
     }
     if let Some(result) = try_reproject_dtype::<u16>(
-        py, data, src_affine, dst_affine, dst_width, dst_height, src_crs, dst_crs, resample,
-        src_nodata, working,
+        py,
+        data,
+        src_affine,
+        dst_affine,
+        dst_width,
+        dst_height,
+        src_crs,
+        dst_crs,
+        resample,
+        src_nodata,
+        working,
+        num_threads,
     )? {
         return Ok(result);
     }
     if let Some(result) = try_reproject_dtype::<i16>(
-        py, data, src_affine, dst_affine, dst_width, dst_height, src_crs, dst_crs, resample,
-        src_nodata, working,
+        py,
+        data,
+        src_affine,
+        dst_affine,
+        dst_width,
+        dst_height,
+        src_crs,
+        dst_crs,
+        resample,
+        src_nodata,
+        working,
+        num_threads,
     )? {
         return Ok(result);
     }
     if let Some(result) = try_reproject_dtype::<u32>(
-        py, data, src_affine, dst_affine, dst_width, dst_height, src_crs, dst_crs, resample,
-        src_nodata, working,
+        py,
+        data,
+        src_affine,
+        dst_affine,
+        dst_width,
+        dst_height,
+        src_crs,
+        dst_crs,
+        resample,
+        src_nodata,
+        working,
+        num_threads,
     )? {
         return Ok(result);
     }
     if let Some(result) = try_reproject_dtype::<i32>(
-        py, data, src_affine, dst_affine, dst_width, dst_height, src_crs, dst_crs, resample,
-        src_nodata, working,
+        py,
+        data,
+        src_affine,
+        dst_affine,
+        dst_width,
+        dst_height,
+        src_crs,
+        dst_crs,
+        resample,
+        src_nodata,
+        working,
+        num_threads,
     )? {
         return Ok(result);
     }
     if let Some(result) = try_reproject_dtype::<u64>(
-        py, data, src_affine, dst_affine, dst_width, dst_height, src_crs, dst_crs, resample,
-        src_nodata, working,
+        py,
+        data,
+        src_affine,
+        dst_affine,
+        dst_width,
+        dst_height,
+        src_crs,
+        dst_crs,
+        resample,
+        src_nodata,
+        working,
+        num_threads,
     )? {
         return Ok(result);
     }
     if let Some(result) = try_reproject_dtype::<i64>(
-        py, data, src_affine, dst_affine, dst_width, dst_height, src_crs, dst_crs, resample,
-        src_nodata, working,
+        py,
+        data,
+        src_affine,
+        dst_affine,
+        dst_width,
+        dst_height,
+        src_crs,
+        dst_crs,
+        resample,
+        src_nodata,
+        working,
+        num_threads,
     )? {
         return Ok(result);
     }
@@ -118,6 +221,7 @@ fn try_reproject_dtype<T: Pixel + Element>(
     resample: Resample,
     src_nodata: Option<f64>,
     working: WorkingType,
+    num_threads: Option<usize>,
 ) -> PyResult<Option<Py<PyAny>>> {
     let Ok(buffer) = PyBuffer::<T>::get(data) else {
         return Ok(None);
@@ -141,36 +245,37 @@ fn try_reproject_dtype<T: Pixel + Element>(
     let dst_grid = GridSpec::new(dst_width, dst_height, dst_affine);
     let src_nodata = src_nodata.map(T::from_f64);
 
-    let out = match (src_crs, dst_crs) {
-        (Some(src_crs), Some(dst_crs)) => {
-            let dst_to_src = ProjTransform::new_known_crs(dst_crs, src_crs)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            core_reproject(
-                src_view,
-                &src_grid,
-                &dst_grid,
-                resample,
-                &dst_to_src,
-                src_nodata,
-                Some(working),
-            )
-        }
-        (None, None) => core_reproject(
-            src_view,
-            &src_grid,
-            &dst_grid,
-            resample,
-            &warp_rs::IdentityTransform,
-            src_nodata,
-            Some(working),
-        ),
-        _ => {
-            return Err(PyValueError::new_err(
-                "either pass both src_crs and dst_crs, or neither",
-            ));
-        }
-    }
-    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let out = py
+        .detach(|| {
+            run_with_optional_threads(num_threads, || match (src_crs, dst_crs) {
+                (Some(src_crs), Some(dst_crs)) => {
+                    let dst_to_src = ProjTransform::new_known_crs(dst_crs, src_crs)
+                        .map_err(|e| e.to_string())?;
+                    core_reproject(
+                        src_view,
+                        &src_grid,
+                        &dst_grid,
+                        resample,
+                        &dst_to_src,
+                        src_nodata,
+                        Some(working),
+                    )
+                    .map_err(|e| e.to_string())
+                }
+                (None, None) => core_reproject(
+                    src_view,
+                    &src_grid,
+                    &dst_grid,
+                    resample,
+                    &warp_rs::IdentityTransform,
+                    src_nodata,
+                    Some(working),
+                )
+                .map_err(|e| e.to_string()),
+                _ => Err("either pass both src_crs and dst_crs, or neither".to_string()),
+            })
+        })
+        .map_err(PyValueError::new_err)?;
 
     let np = PyModule::import(py, "numpy")
         .map_err(|_| PyImportError::new_err("numpy is required for Python bindings"))?;
@@ -185,6 +290,24 @@ fn try_reproject_dtype<T: Pixel + Element>(
     let reshaped = array.call_method1("reshape", ((out.bands(), out.height(), out.width()),))?;
 
     Ok(Some(reshaped.unbind()))
+}
+
+fn run_with_optional_threads<R, F>(num_threads: Option<usize>, f: F) -> Result<R, String>
+where
+    F: FnOnce() -> Result<R, String> + Send,
+    R: Send,
+{
+    match num_threads {
+        Some(0) => Err("num_threads must be >= 1".to_string()),
+        Some(n) => {
+            let pool = ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .map_err(|e| format!("failed to build rayon thread pool: {e}"))?;
+            pool.install(f)
+        }
+        None => f(),
+    }
 }
 
 fn parse_resample(name: &str) -> PyResult<Resample> {
