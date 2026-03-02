@@ -1,10 +1,3 @@
-"""Example: async-geotiff read() -> warp_rs.reproject().
-
-This assumes pixels are already fetched/decoded into memory by async-geotiff.
-"""
-
-from __future__ import annotations
-
 import asyncio
 
 from affine import Affine
