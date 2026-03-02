@@ -1,2 +1,9 @@
 /target
 /TCI*
+*.so
+*.pyd
+*.pyc
+*.dSYM/
+python/.venv/
+python/target/
+python/warp_rs/__pycache__/

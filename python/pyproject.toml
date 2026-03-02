@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "warp-rs"
+version = "0.1.0"
+description = "Python bindings for warp-rs reprojection/resampling"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.23", "affine>=2.4", "pyproj>=3.6"]
+
+[project.optional-dependencies]
+async_geotiff = ["async-geotiff", "obstore"]
+
+[dependency-groups]
+dev = ["maturin>=1.7,<2.0"]
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+python-source = "."
+module-name = "warp_rs._warp_rs"
+features = ["extension-module"]
