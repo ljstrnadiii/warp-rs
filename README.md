@@ -20,7 +20,7 @@ The core path is destination-driven: each destination pixel is mapped back to so
 
 ## Current Scope
 
-- `f32` raster values
+- primitive numeric and boolean raster values (`u8/i8/u16/i16/u32/i32/u64/i64/f32/f64/bool`)
 - 2D raster geometry with optional multi-band data
 - source layouts:
   - chunky (pixel interleaved: `[y][x][band]`)
@@ -33,7 +33,7 @@ The core path is destination-driven: each destination pixel is mapped back to so
 
 - Reprojection and sampling:
   - `reproject(...)`
-  - `Resample::{Nearest, Bilinear}`
+  - `Resample::{Nearest, Bilinear, Cubic, Average, Sum}`
 - Grid and transforms:
   - `GridSpec`
   - `Affine2D`
@@ -66,6 +66,7 @@ Source setup is zero-copy via `RasterView`:
 - `RasterView::try_new_planar(...)`
 
 Both constructors borrow `&[f32]`; no source buffer copy is required.
+Both constructors borrow `&[T]`; no source buffer copy is required.
 
 Output is newly computed into `RasterOwned` (as expected for warping), and now preserves the source layout.
 
@@ -85,6 +86,12 @@ This is intended to integrate cleanly with tile fetch/decode layers (for example
 - default: no PROJ dependency
 - `proj`: enables `ProjTransform` via optional `proj` crate
 - `e2e-tiff`: enables local `async-tiff` E2E example (`TCI.tif` read/decode + warp)
+
+Python bindings are packaged as a separate crate under `python/`.
+
+## Python Bindings
+
+See [`python/README.md`](python/README.md) for setup and usage.
 
 ## Benchmarks
 

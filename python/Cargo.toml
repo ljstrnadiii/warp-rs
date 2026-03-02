@@ -1,0 +1,17 @@
+[package]
+name = "py-warp-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Python bindings for warp-rs"
+
+[lib]
+name = "_warp_rs"
+crate-type = ["cdylib"]
+
+[features]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+warp-rs = { path = "..", features = ["proj"] }
+pyo3 = { version = "0.27.2", features = ["macros"] }
+rayon = "1.11.0"
