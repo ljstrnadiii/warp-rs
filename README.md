@@ -13,7 +13,7 @@ A focused Rust crate for raster reprojection and resampling with explicit contro
 
 - affine transforms between pixel and world coordinates
 - optional CRS transforms (via feature-gated PROJ)
-- resampling (`Nearest`, `Bilinear`)
+- resampling (`Nearest`, `Bilinear`, `Cubic`, `Average`, `Sum`)
 - nodata-aware sampling
 
 The core path is destination-driven: each destination pixel is mapped back to source space, then sampled.
@@ -88,7 +88,7 @@ This is intended to integrate cleanly with tile fetch/decode layers (for example
 
 ## Benchmarks
 
-Run Criterion benchmarks (layout x resample matrix) for a moderate `3 x 1024 x 1024` raster from `EPSG:4326` to `EPSG:3857`:
+Run Criterion benchmarks (dtype x validity x resample matrix) for a moderate `3 x 1024 x 1024` raster from `EPSG:4326` to `EPSG:3857`:
 
 ```bash
 cargo bench --features proj

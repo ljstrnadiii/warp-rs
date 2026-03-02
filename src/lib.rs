@@ -1,4 +1,5 @@
 mod affine;
+mod dtype;
 mod error;
 mod grid;
 mod planner;
@@ -7,6 +8,7 @@ mod transform;
 mod warp;
 
 pub use affine::Affine2D;
+pub use dtype::{DType, Pixel, TypePolicy, WorkingType};
 pub use error::WarpError;
 pub use grid::GridSpec;
 pub use planner::{
@@ -15,7 +17,7 @@ pub use planner::{
 };
 pub use raster::{RasterLayout, RasterOwned, RasterView};
 pub use transform::{CoordinateTransform, IdentityTransform};
-pub use warp::{NodataPolicy, Resample, reproject};
+pub use warp::{Resample, reproject};
 
 #[cfg(feature = "proj")]
 pub use transform::ProjTransform;

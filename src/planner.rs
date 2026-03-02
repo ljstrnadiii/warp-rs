@@ -322,6 +322,10 @@ fn estimate_source_window(
     let support = match resample {
         Resample::Nearest => 0.5,
         Resample::Bilinear => 1.0,
+        // Conservative placeholder support for staged methods.
+        // Average/Sum support is scale-dependent in full implementations.
+        Resample::Cubic => 2.0,
+        Resample::Average | Resample::Sum => 1.0,
     };
 
     let src_x0 = (min_px - support).floor() as isize;
@@ -359,7 +363,7 @@ fn sample_point(
     max_py: &mut f64,
     seen: &mut bool,
 ) {
-    let (world_x, world_y) = dst_grid.affine.map(x as f64, y as f64);
+    let (world_x, world_y) = dst_grid.affine.map(x as f64 + 0.5, y as f64 + 0.5);
     let Some((src_world_x, src_world_y)) = dst_to_src.transform(world_x, world_y) else {
         return;
     };

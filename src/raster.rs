@@ -1,4 +1,4 @@
-use crate::WarpError;
+use crate::{Pixel, WarpError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RasterLayout {
@@ -19,18 +19,31 @@ impl RasterLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct RasterView<'a> {
-    data: &'a [f32],
+fn expected_len(width: usize, height: usize, bands: usize) -> usize {
+    width.saturating_mul(height).saturating_mul(bands)
+}
+
+fn shape_for_layout(
     width: usize,
     height: usize,
     bands: usize,
     layout: RasterLayout,
+) -> (usize, usize, usize) {
+    match layout {
+        RasterLayout::Chunky => (height, width, bands),
+        RasterLayout::Planar => (bands, height, width),
+    }
 }
 
-impl<'a> RasterView<'a> {
+#[derive(Debug, Clone, Copy)]
+pub struct RasterView<'a, T = f32> {
+    data: ndarray::ArrayView3<'a, T>,
+    layout: RasterLayout,
+}
+
+impl<'a, T> RasterView<'a, T> {
     pub fn try_new(
-        data: &'a [f32],
+        data: &'a [T],
         width: usize,
         height: usize,
         bands: usize,
@@ -39,29 +52,30 @@ impl<'a> RasterView<'a> {
     }
 
     pub fn try_new_with_layout(
-        data: &'a [f32],
+        data: &'a [T],
         width: usize,
         height: usize,
         bands: usize,
         layout: RasterLayout,
     ) -> Result<Self, WarpError> {
-        let expected = width.saturating_mul(height).saturating_mul(bands);
+        let expected = expected_len(width, height, bands);
         let actual = data.len();
         if expected != actual {
             return Err(WarpError::SourceShapeMismatch { expected, actual });
         }
 
+        let shaped =
+            ndarray::ArrayView3::from_shape(shape_for_layout(width, height, bands, layout), data)
+                .expect("RasterView shape was validated at construction");
+
         Ok(Self {
-            data,
-            width,
-            height,
-            bands,
+            data: shaped,
             layout,
         })
     }
 
     pub fn try_new_chunky(
-        data: &'a [f32],
+        data: &'a [T],
         width: usize,
         height: usize,
         bands: usize,
@@ -70,7 +84,7 @@ impl<'a> RasterView<'a> {
     }
 
     pub fn try_new_planar(
-        data: &'a [f32],
+        data: &'a [T],
         width: usize,
         height: usize,
         bands: usize,
@@ -78,46 +92,68 @@ impl<'a> RasterView<'a> {
         Self::try_new_with_layout(data, width, height, bands, RasterLayout::Planar)
     }
 
-    pub fn data(&self) -> &'a [f32] {
+    pub fn data(&self) -> &[T] {
         self.data
+            .as_slice_memory_order()
+            .expect("RasterView storage must be contiguous")
     }
 
     pub fn width(&self) -> usize {
-        self.width
+        match self.layout {
+            RasterLayout::Chunky => self.data.dim().1,
+            RasterLayout::Planar => self.data.dim().2,
+        }
     }
 
     pub fn height(&self) -> usize {
-        self.height
+        match self.layout {
+            RasterLayout::Chunky => self.data.dim().0,
+            RasterLayout::Planar => self.data.dim().1,
+        }
     }
 
     pub fn bands(&self) -> usize {
-        self.bands
+        match self.layout {
+            RasterLayout::Chunky => self.data.dim().2,
+            RasterLayout::Planar => self.data.dim().0,
+        }
     }
 
     pub fn layout(&self) -> RasterLayout {
         self.layout
     }
 
+    pub fn as_ndarray_bhw(&self) -> ndarray::ArrayView3<'a, T> {
+        match self.layout {
+            RasterLayout::Planar => self.data,
+            RasterLayout::Chunky => self.data.permuted_axes([2, 0, 1]),
+        }
+    }
+
+    pub fn to_ndarray_bhw_owned(&self) -> ndarray::Array3<T>
+    where
+        T: Clone,
+    {
+        self.as_ndarray_bhw().to_owned()
+    }
+
     pub fn index(&self, x: usize, y: usize, band: usize) -> usize {
         match self.layout {
-            RasterLayout::Chunky => (y * self.width + x) * self.bands + band,
-            RasterLayout::Planar => band * (self.width * self.height) + y * self.width + x,
+            RasterLayout::Chunky => (y * self.width() + x) * self.bands() + band,
+            RasterLayout::Planar => band * (self.width() * self.height()) + y * self.width() + x,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct RasterOwned {
-    data: Vec<f32>,
-    width: usize,
-    height: usize,
-    bands: usize,
+pub struct RasterOwned<T = f32> {
+    data: ndarray::Array3<T>,
     layout: RasterLayout,
 }
 
-impl RasterOwned {
+impl<T> RasterOwned<T> {
     pub fn try_new(
-        data: Vec<f32>,
+        data: Vec<T>,
         width: usize,
         height: usize,
         bands: usize,
@@ -126,70 +162,65 @@ impl RasterOwned {
     }
 
     pub fn try_new_with_layout(
-        data: Vec<f32>,
+        data: Vec<T>,
         width: usize,
         height: usize,
         bands: usize,
         layout: RasterLayout,
     ) -> Result<Self, WarpError> {
-        let expected = width.saturating_mul(height).saturating_mul(bands);
+        let expected = expected_len(width, height, bands);
         let actual = data.len();
         if expected != actual {
             return Err(WarpError::SourceShapeMismatch { expected, actual });
         }
 
+        let shaped =
+            ndarray::Array3::from_shape_vec(shape_for_layout(width, height, bands, layout), data)
+                .expect("RasterOwned shape was validated at construction");
+
         Ok(Self {
-            data,
-            width,
-            height,
-            bands,
+            data: shaped,
             layout,
         })
     }
 
-    pub fn from_filled(width: usize, height: usize, bands: usize, fill: f32) -> Self {
-        Self::from_filled_with_layout(width, height, bands, fill, RasterLayout::Chunky)
-    }
-
-    pub fn from_filled_with_layout(
-        width: usize,
-        height: usize,
-        bands: usize,
-        fill: f32,
-        layout: RasterLayout,
-    ) -> Self {
-        let len: usize = width.saturating_mul(height).saturating_mul(bands);
-        Self {
-            data: vec![fill; len],
-            width,
-            height,
-            bands,
-            layout,
-        }
-    }
-
-    pub fn data(&self) -> &[f32] {
-        &self.data
-    }
-
-    pub fn data_mut(&mut self) -> &mut [f32] {
-        &mut self.data
-    }
-
-    pub fn into_inner(self) -> Vec<f32> {
+    pub fn data(&self) -> &[T] {
         self.data
+            .as_slice_memory_order()
+            .expect("RasterOwned storage must be contiguous")
+    }
+
+    pub fn data_mut(&mut self) -> &mut [T] {
+        self.data
+            .as_slice_memory_order_mut()
+            .expect("RasterOwned storage must be contiguous")
+    }
+
+    pub fn into_inner(self) -> Vec<T> {
+        let (data, offset) = self.data.into_raw_vec_and_offset();
+        debug_assert_eq!(offset, Some(0));
+        data
     }
 
     pub fn width(&self) -> usize {
-        self.width
+        match self.layout {
+            RasterLayout::Chunky => self.data.dim().1,
+            RasterLayout::Planar => self.data.dim().2,
+        }
     }
 
     pub fn height(&self) -> usize {
-        self.height
+        match self.layout {
+            RasterLayout::Chunky => self.data.dim().0,
+            RasterLayout::Planar => self.data.dim().1,
+        }
     }
 
     pub fn bands(&self) -> usize {
-        self.bands
+        match self.layout {
+            RasterLayout::Chunky => self.data.dim().2,
+            RasterLayout::Planar => self.data.dim().0,
+        }
     }
 
     pub fn layout(&self) -> RasterLayout {
@@ -198,19 +229,97 @@ impl RasterOwned {
 
     pub fn index(&self, x: usize, y: usize, band: usize) -> usize {
         match self.layout {
-            RasterLayout::Chunky => (y * self.width + x) * self.bands + band,
-            RasterLayout::Planar => band * (self.width * self.height) + y * self.width + x,
+            RasterLayout::Chunky => (y * self.width() + x) * self.bands() + band,
+            RasterLayout::Planar => band * (self.width() * self.height()) + y * self.width() + x,
         }
     }
 
-    pub fn view(&self) -> RasterView<'_> {
+    pub fn view(&self) -> RasterView<'_, T> {
         RasterView {
-            data: &self.data,
-            width: self.width,
-            height: self.height,
-            bands: self.bands,
+            data: self.data.view(),
             layout: self.layout,
         }
+    }
+
+    pub fn as_ndarray_bhw(&self) -> ndarray::ArrayView3<'_, T> {
+        self.view().as_ndarray_bhw()
+    }
+
+    pub fn as_ndarray_bhw_mut(&mut self) -> ndarray::ArrayViewMut3<'_, T> {
+        match self.layout {
+            RasterLayout::Planar => self.data.view_mut(),
+            RasterLayout::Chunky => self.data.view_mut().permuted_axes([2, 0, 1]),
+        }
+    }
+}
+
+impl<T> RasterOwned<T>
+where
+    T: Clone,
+{
+    pub fn from_filled(width: usize, height: usize, bands: usize, fill: T) -> Self {
+        Self::from_filled_with_layout(width, height, bands, fill, RasterLayout::Chunky)
+    }
+
+    pub fn from_filled_with_layout(
+        width: usize,
+        height: usize,
+        bands: usize,
+        fill: T,
+        layout: RasterLayout,
+    ) -> Self {
+        let data = ndarray::Array3::from_elem(shape_for_layout(width, height, bands, layout), fill);
+        Self { data, layout }
+    }
+
+    pub fn to_ndarray_bhw_owned(&self) -> ndarray::Array3<T> {
+        self.as_ndarray_bhw().to_owned()
+    }
+
+    pub fn from_ndarray_bhw(data: ndarray::Array3<T>, layout: RasterLayout) -> Self {
+        let data = match layout {
+            RasterLayout::Planar => data,
+            RasterLayout::Chunky => data
+                .permuted_axes([1, 2, 0])
+                .as_standard_layout()
+                .to_owned(),
+        };
+
+        Self { data, layout }
+    }
+}
+
+impl<T: Pixel> RasterOwned<T> {
+    pub fn try_new_typed<U: Pixel>(
+        data: &[U],
+        width: usize,
+        height: usize,
+        bands: usize,
+    ) -> Result<Self, WarpError> {
+        Self::try_new_typed_with_layout(data, width, height, bands, RasterLayout::Chunky)
+    }
+
+    pub fn try_new_typed_with_layout<U: Pixel>(
+        data: &[U],
+        width: usize,
+        height: usize,
+        bands: usize,
+        layout: RasterLayout,
+    ) -> Result<Self, WarpError> {
+        let expected = expected_len(width, height, bands);
+        let actual = data.len();
+        if expected != actual {
+            return Err(WarpError::SourceShapeMismatch { expected, actual });
+        }
+
+        let shaped =
+            ndarray::ArrayView3::from_shape(shape_for_layout(width, height, bands, layout), data)
+                .expect("typed source shape was validated at construction");
+        let casted = shaped.mapv(|value| T::from_f64(value.to_f64()));
+        Ok(Self {
+            data: casted,
+            layout,
+        })
     }
 }
 
@@ -264,5 +373,87 @@ mod tests {
         assert_eq!(r.layout(), RasterLayout::Planar);
         assert_eq!(r.data()[r.index(1, 1, 0)], 4.0);
         assert_eq!(r.data()[r.index(1, 1, 1)], 40.0);
+    }
+
+    #[test]
+    fn ndarray_adapter_planar_has_expected_shape_and_values() {
+        let planar = vec![
+            1.0, 2.0, 3.0, 4.0, //
+            10.0, 20.0, 30.0, 40.0,
+        ];
+        let view = RasterView::try_new_planar(&planar, 2, 2, 2).unwrap();
+        let arr = view.as_ndarray_bhw();
+        assert_eq!(arr.shape(), &[2, 2, 2]);
+        assert_eq!(arr[[0, 1, 1]], 4.0);
+        assert_eq!(arr[[1, 1, 0]], 30.0);
+        assert_eq!(arr.as_ptr(), planar.as_ptr());
+    }
+
+    #[test]
+    fn ndarray_adapter_chunky_maps_to_bhw_view() {
+        let chunky = vec![
+            1.0, 10.0, 2.0, 20.0, //
+            3.0, 30.0, 4.0, 40.0,
+        ];
+        let view = RasterView::try_new_chunky(&chunky, 2, 2, 2).unwrap();
+        let arr = view.as_ndarray_bhw();
+        assert_eq!(arr.shape(), &[2, 2, 2]);
+        assert_eq!(arr[[0, 0, 1]], 2.0);
+        assert_eq!(arr[[1, 1, 0]], 30.0);
+    }
+
+    #[test]
+    fn raster_owned_from_ndarray_chunky_roundtrip() {
+        let arr = ndarray::Array3::from_shape_vec(
+            (2, 2, 2),
+            vec![
+                1.0, 2.0, 3.0, 4.0, //
+                10.0, 20.0, 30.0, 40.0,
+            ],
+        )
+        .unwrap();
+
+        let owned = RasterOwned::from_ndarray_bhw(arr.clone(), RasterLayout::Chunky);
+        assert_eq!(
+            owned.data(),
+            &[
+                1.0, 10.0, 2.0, 20.0, //
+                3.0, 30.0, 4.0, 40.0
+            ]
+        );
+        assert_eq!(owned.to_ndarray_bhw_owned(), arr);
+    }
+
+    #[test]
+    fn typed_constructor_supports_f32() {
+        let src = [1.0f32, 2.0, 3.0, 4.0];
+        let owned = RasterOwned::<f32>::try_new_typed(&src, 2, 2, 1).unwrap();
+        assert_eq!(owned.data(), &src);
+    }
+
+    #[test]
+    fn typed_constructor_supports_integer_family() {
+        let u8_src = [1u8, 2, 3, 4];
+        let i16_src = [-1i16, 2, -3, 4];
+
+        let u8_owned = RasterOwned::<f32>::try_new_typed(&u8_src, 2, 2, 1).unwrap();
+        let i16_owned = RasterOwned::<f32>::try_new_typed(&i16_src, 2, 2, 1).unwrap();
+
+        assert_eq!(u8_owned.data(), &[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(i16_owned.data(), &[-1.0, 2.0, -3.0, 4.0]);
+    }
+
+    #[test]
+    fn typed_constructor_supports_f64() {
+        let src = [1.25f64, 2.5, -3.75, 4.0];
+        let owned = RasterOwned::<f32>::try_new_typed(&src, 2, 2, 1).unwrap();
+        assert_eq!(owned.data(), &[1.25, 2.5, -3.75, 4.0]);
+    }
+
+    #[test]
+    fn typed_constructor_supports_bool() {
+        let src = [true, false, true, false];
+        let owned = RasterOwned::<f32>::try_new_typed(&src, 2, 2, 1).unwrap();
+        assert_eq!(owned.data(), &[1.0, 0.0, 1.0, 0.0]);
     }
 }
